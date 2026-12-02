@@ -52,22 +52,13 @@ using Draw=void(__cdecl*)();
 
 Draw nextHud=reinterpret_cast<Draw>(0x53E230), nextAfter=reinterpret_cast<Draw>(0x58D490), nextFonts=reinterpret_cast<Draw>(0x71A210);
 
-
-uintptr_t playerVehicle(unsigned& mode, unsigned& zoom) {
+uintptr_t playerVehicle(unsigned active, uintptr_t view, unsigned mode, unsigned zoom) {
     const auto c=cameraAddress;
-    const unsigned active=read<uint8_t>(c+0x59);
-    if(active>=3 || !read<uint8_t>(c+0x2B) || read<unsigned>(c+0xB0) ||
-       read<uint8_t>(c+0x39) || read<uint8_t>(c+0x3D) || read<uint8_t>(c+0x43) ||
-       read<uint8_t>(c+0xCB5))
-        return 0;
-    auto view=c+0x174+active*0x238;
-    mode=read<uint16_t>(view+0xC);
-    zoom=read<unsigned>(c+0xB4);
     if(!supported(mode,zoom)) return 0;
     if(read<uint8_t>(c+0x58)) {
         // A stock chase-to-chase transition still belongs to the same driving
         // camera. Keep the displayed pose/FOV through this transition.
-        if(!zoom || !state.vehicle || !state.zoom || active>1) return 0;
+        if(!zoom || !state.vehicle || !state.zoom) return 0;
         const auto other=c+0x174+(1u-active)*0x238;
         const auto otherMode=read<uint16_t>(other+0xC);
         if((otherMode!=18 && otherMode!=22) || read<uintptr_t>(other+0x21C)!=state.vehicle ||
@@ -203,24 +194,45 @@ ChaseFrame stockChase(uintptr_t view,const Vehicle& vehicle) {
          length(focus-vehicle.centre)<std::max(5.f,vehicle.rearExtent+vehicle.roof+2.f))) return {};
     return {focus,(distance>.25f && distance<=maximum+1.f) ? distance : maximum};
 }
+float releaseCamera(float nativeFov) {
+    if(state.vehicle) state={};
+    if(exitBlend.valid) exitBlend={};
+    return nativeFov;
+}
 float applyCamera(float nativeFov) {
-    unsigned mode{},zoom{};
-    const auto car=selected!=Profile::Native && gameplay() ? playerVehicle(mode,zoom) : 0;
-    const auto mat=car ? read<uintptr_t>(car+0x14) : 0;
     const float dt=read<float>(0xB7CB5C)*.02f;
+    const auto active=read<uint8_t>(cameraAddress+0x59);
+    // The world viewer uses the third CCam even while the player targets a car.
+    if(selected==Profile::Native || !gameplay() || !(dt>0 && dt<=.15f) ||
+       read<uint8_t>(cameraAddress+0x56) || active>=2 ||
+       !read<uint8_t>(cameraAddress+0x2B) || read<unsigned>(cameraAddress+0xB0) ||
+       read<uint8_t>(cameraAddress+0x39) || read<uint8_t>(cameraAddress+0x3D) ||
+       read<uint8_t>(cameraAddress+0x43) || read<uint8_t>(cameraAddress+0xCB5)) {
+        return releaseCamera(nativeFov);
+    }
+    // A replacement view can retain GTA's chase mode and zoom while bypassing
+    // the stock matrix writer. Check each update because ownership can change
+    // on entering or leaving the vehicle view without unloading the other ASI.
+    constexpr uint8_t stockMatrixStore[]={0x89,0x8e,0x74,0x09,0x00,0x00};
+    if(std::memcmp(reinterpret_cast<const void*>(0x52C768),stockMatrixStore,
+                   sizeof(stockMatrixStore))!=0)
+        return releaseCamera(nativeFov);
+    const auto view=cameraAddress+0x174+active*0x238;
+    const unsigned mode=read<uint16_t>(view+0xC);
+    unsigned zoom=read<unsigned>(cameraAddress+0xB4);
+    const auto car=playerVehicle(active,view,mode,zoom);
+    const auto mat=car ? read<uintptr_t>(car+0x14) : 0;
+    if(!mat && !exitBlend.valid) {
+        if(state.vehicle) state={};
+        return nativeFov;
+    }
     const auto base=cameraAddress+0x974;
     const Pose native{read<Vec>(base+48),read<Vec>(base+16),read<Vec>(base+32)};
     const unsigned frame=read<unsigned>(gameFrame);
-    if(!(dt>0 && dt<=.15f) || selected==Profile::Native || !gameplay()) {
-        state={}; exitBlend={}; return nativeFov;
-    }
     if(!mat) {
-        state={};
-        if(!exitBlend.valid) return nativeFov;
-        const unsigned active=read<uint8_t>(cameraAddress+0x59);
-        const auto view=cameraAddress+0x174+active*0x238;
+        if(state.vehicle) state={};
         const auto ped=reinterpret_cast<FindPed>(0x56E210)(-1);
-        const bool playerExit=ped && active<3 && !read<unsigned>(cameraAddress+0xB0) &&
+        const bool playerExit=ped &&
             (mode==4 || mode==18 || mode==16 || mode==22) &&
             (read<uintptr_t>(view+0x21C)==ped || !reinterpret_cast<FindCar>(0x56E0D0)(-1,false));
         if(!playerExit || frame-exitBlend.frame>1 ||
@@ -237,10 +249,18 @@ float applyCamera(float nativeFov) {
         writePose(orient(end,eye),native);
         return exitBlend.fov+(nativeFov-exitBlend.fov)*w;
     }
-    const auto view=cameraAddress+0x174+read<uint8_t>(cameraAddress+0x59)*0x238;
     if(read<unsigned>(view+0x28)!=3) {
         // GTA's discrete look commands include the combined rear view.
-        state={}; exitBlend={}; return nativeFov;
+        return releaseCamera(nativeFov);
+    }
+    const bool repeated=exitBlend.valid && exitBlend.frame==frame &&
+        length(native.position-exitBlend.last.position)<.0001f &&
+        dot(native.front,exitBlend.last.front)>.999999f;
+    if(!repeated && !read<uint8_t>(cameraAddress+0x58)) {
+        const Vec offset=native.position-read<Vec>(view+0x19C);
+        if(dot(offset,offset)>16.f || dot(native.front,read<Vec>(view+0x190))<.85f) {
+            return releaseCamera(nativeFov);
+        }
     }
     const bool roof=roofOptions.enabled;
     if(roof && zoom==2) {
@@ -248,10 +268,8 @@ float applyCamera(float nativeFov) {
         zoom=cycling && state.zoom==1 ? 3u : 1u;
         write(cameraAddress+0xB4,zoom);
     }
-    if(exitBlend.valid && state.vehicle==car && state.zoom==zoom && state.usedRoof==roof &&
-       state.profile==selected && exitBlend.frame==frame &&
-       length(native.position-exitBlend.last.position)<.0001f &&
-       dot(native.front,exitBlend.last.front)>.999999f) return exitBlend.fov;
+    if(repeated && state.vehicle==car && state.zoom==zoom && state.usedRoof==roof &&
+       state.profile==selected) return exitBlend.fov;
     updateInput(car,mat,view,frame,zoom,dt);
     const Response& effect=state.effect;
     if((zoom && effect.lag==0) || (!zoom && effect.targetHeight==0)) return nativeFov;

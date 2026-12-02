@@ -120,11 +120,12 @@ Events Detector::update(World& world,const Frame& frame) {
     }
     // Candidate centres cover the swept interval even when a thin post falls
     // between frames. No game pointers survive as dereferenceable references.
+    if(prime) return result;
     constexpr int capacity=256;
     std::array<Body,capacity> bodies;
     Vec centre=frame.position+along*(lead*.5f);
     int n=world.nearby(centre,lead+cfg.passMetres+7.f,along,bodies.data(),capacity);
-    for(int i=0;!prime && i<std::min(n,capacity);++i) {
+    for(int i=0;i<std::min(n,capacity);++i) {
         const auto& b=bodies[i]; Vec delta=b.centre-frame.position;
         float verticalReach=b.sign?cfg.roofMetres:(b.family==Family::Post?2.2f:.65f);
         if(frame.position.z+verticalReach<b.lowZ || frame.position.z-.6f>b.highZ)continue;

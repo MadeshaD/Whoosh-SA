@@ -218,7 +218,6 @@ void updateWind(Vec origin,float speed,Vec velocity,DWORD now) {
     if(windActive && length(origin-lastWindOrigin)>20.f)clearTrails();
     lastWindOrigin=origin;
     if(!settings.wind || settings.windOpacity<=0 || speed<settings.windStart) {
-        if(!settings.wind || settings.windOpacity<=0)windParticles={};
         windActive=false;
         return;
     }
@@ -246,6 +245,10 @@ void updateTrails(uintptr_t car,float speed,bool nitro,DWORD now) {
     if(!matrix){clearTrails();return;}
     Vec origin=read<Vec>(matrix+48);
     updateWind(origin,speed,read<Vec>(car+0x44)*50.f,now);
+    if(!settings.lights || !nitro) {
+        if(tracks[0].radius || tracks[1].radius) tracks={};
+        return;
+    }
     auto index=read<unsigned short>(car+0x22);
     auto model=index<20000?read<uintptr_t>(0xA9B0C8+4*index):0;
     auto dummies=model?read<uintptr_t>(model+0x5c):0;
@@ -259,7 +262,7 @@ void updateTrails(uintptr_t car,float speed,bool nitro,DWORD now) {
     BYTE active=read<BYTE>(car+0x584);
     for(unsigned side=0;side<tracks.size();++side) {
         auto& t=tracks[side];
-        if(!settings.lights || !nitro || !lightsOn || !(active&(side?8:4))) {t={};continue;}
+        if(!lightsOn || !(active&(side?8:4))) {t={};continue;}
         Vec centre=rear+x*(marker.x*(side?-1.f:1.f));
         // GTA provides positions, but no reliable dimensions for an individual lens.
         const Vec point=centre-y*.055f;
@@ -758,6 +761,7 @@ void report(FILE* file) {
                  blurStage,static_cast<unsigned long>(blurResult),blurFrames,windFrames,lampFrames,flareFrames);
 }
 void configure(Options value){
+    if(!value.wind || value.windOpacity<=0) { windParticles={}; windActive=false; }
     if(settings.exhaustSmoke && !value.exhaustSmoke)exhaustHistory.streams[2]={};
     settings=value;
 }
