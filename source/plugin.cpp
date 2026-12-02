@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <windows.h>
+#include "hooks.hpp"
 #include "audio.hpp"
 #include "camera_game.hpp"
 #include "visuals.hpp"
@@ -16,8 +16,8 @@ using Nearby=void(__cdecl*)(const Vec&,float,bool,short*,short,uintptr_t*,bool,b
 using GetCol=uintptr_t(__thiscall*)(uintptr_t);
 using FindVehicle=uintptr_t(__cdecl*)(int,bool);
 using FindPed=uintptr_t(__cdecl*)(int);
-using GameService=void(__thiscall*)(void*);
-GameService previousService{};
+using WorldLights=void(__cdecl*)(void*);
+WorldLights nextWorldLights{};
 HMODULE module{};
 Detector detector;
 bool initialized{},enabled{},wasDriving{};
@@ -180,7 +180,7 @@ void reload() {
         static bool started=false;
         if(FILE* file=_wfopen((directory+L"\\Whoosh.SA.log").c_str(),started?L"ab":L"wb")) {
             started=true;
-            std::fprintf(file,"Whoosh.SA 0.46 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
+            std::fprintf(file,"Whoosh.SA 0.47 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
                 enabled,reloadKey,profile,hudShake,fx.blur,fx.strength*100,fx.wind,fx.windOpacity*100,fx.lights,fx.flares,windEnabled,settingGain*100,cfg.passMetres,cfg.roofMetres);
             std::fclose(file);
         }
@@ -255,8 +255,8 @@ void service() {
         audio::play(events.list[i]);
     }
 }
-void __fastcall frame(void* engine,void*) {
-    previousService(engine);
+void __cdecl frame(void* world) {
+    nextWorldLights(world);
     try { service(); } catch(...) {enabled=false;camera::select(camera::Profile::Native,1.f);stopDriving();}
 }
 bool equals(uintptr_t p,const char* bytes,size_t n) {
@@ -284,10 +284,13 @@ void install(HMODULE self) {
     if(dos->e_magic!=IMAGE_DOS_SIGNATURE)return;
     auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS*>(base+dos->e_lfanew);
     if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage<=0x81c000)return;
-    constexpr uintptr_t site=0x53e98b;
-    if(!equals(site-5,"\xb9\x90\xbc\xb6\x00\xe8",6) ||
-       !equals(site+5,"\x8b\x15\x38\x70\xc1\x00",6) ||
-       !equals(0x52c90b,"\x85\xc0\x74\x52\x55\x6a\xff",7)) return;
+    // This call follows the audio update on every idle tick, including menus.
+    // Validate its own argument and continuation independently of camera hooks.
+    constexpr uintptr_t site=0x53e997;
+    if(!equals(site-7,"\x8b\x15\x38\x70\xc1\x00\x52\xe8",8) ||
+       !equals(site+5,"\x8b\x44\x24\x14\x83\xc4\x04",7)) return;
+    const auto target=site+5+read<int32_t>(site+1);
+    if(!executableTarget(target)) return;
     DWORD old;
     if(!VirtualProtect(reinterpret_cast<void*>(site+1),4,PAGE_EXECUTE_READWRITE,&old))return;
     HMODULE pinned{};
@@ -299,8 +302,7 @@ void install(HMODULE self) {
             audioCall(0x4fb1d3,0x4fad40,reinterpret_cast<uintptr_t>(nitroLoop));
         visuals::install();
         camera::installGame();
-        auto delta=read<int32_t>(site+1);
-        previousService=reinterpret_cast<GameService>(site+5+delta);
+        nextWorldLights=reinterpret_cast<WorldLights>(target);
         uint32_t displacement=reinterpret_cast<uintptr_t>(&frame)-(site+5);
         std::memcpy(reinterpret_cast<void*>(site+1),&displacement,4);
         FlushInstructionCache(GetCurrentProcess(),reinterpret_cast<void*>(site),5);

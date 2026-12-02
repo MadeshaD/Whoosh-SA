@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <windows.h>
+#include "hooks.hpp"
 #include <cstring>
 #include <vector>
 #include "camera_game.hpp"
@@ -210,12 +210,12 @@ float applyCamera(float nativeFov) {
        read<uint8_t>(cameraAddress+0x43) || read<uint8_t>(cameraAddress+0xCB5)) {
         return releaseCamera(nativeFov);
     }
-    // A replacement view can retain GTA's chase mode and zoom while bypassing
-    // the stock matrix writer. Check each update because ownership can change
-    // on entering or leaving the vehicle view without unloading the other ASI.
-    constexpr uint8_t stockMatrixStore[]={0x89,0x8e,0x74,0x09,0x00,0x00};
-    if(std::memcmp(reinterpret_cast<const void*>(0x52C768),stockMatrixStore,
-                   sizeof(stockMatrixStore))!=0)
+    // Yield when the game branches past all the matrix stores. A call or
+    // detour to an extension may still run them and return the normal pose.
+    constexpr uintptr_t store=0x52C768, afterStores=0x52C7D7;
+    const auto opcode=read<uint8_t>(store);
+    if((opcode==0xEB && store+2+read<int8_t>(store+1)==afterStores) ||
+       (opcode==0xE9 && store+5+read<int32_t>(store+1)==afterStores))
         return releaseCamera(nativeFov);
     const auto view=cameraAddress+0x174+active*0x238;
     const unsigned mode=read<uint16_t>(view+0xC);
@@ -429,11 +429,7 @@ template<class Fn> bool replaceBranch(uintptr_t addr,uint8_t opcode,Fn& previous
     if(target==reinterpret_cast<uintptr_t>(to)) return true;
     // An ASI loaded earlier may already be handling this same call site.
     // Chain its code if it retained the call/jump and the surrounding layout.
-    MEMORY_BASIC_INFORMATION info{};
-    if(!VirtualQuery(reinterpret_cast<void*>(target),&info,sizeof(info)) ||
-       info.State!=MEM_COMMIT || (info.Protect&PAGE_GUARD) ||
-       !(info.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)))
-        return false;
+    if(!executableTarget(target)) return false;
     auto operand=reinterpret_cast<void*>(addr+1);
     DWORD protect;
     if(!VirtualProtect(operand,4,PAGE_EXECUTE_READWRITE,&protect)) return false;
