@@ -15,7 +15,25 @@ int main(int argc,char** argv) {
         std::fclose(file);
         bank[2].push_back(std::move(s));
     }
-    // Isolate each recorded layer and prove that both reach the same output block.
+    // A constant isolated loop exposes the envelope independently of the recording.
+    Bank fixture=bank;
+    for(auto& s:fixture[2])std::fill(s.data.begin(),s.data.end(),s.number==1 ? 16384 : 0);
+    Mixer envelope(std::move(fixture),1);
+    std::array<int16_t,blockFrames*2> block{};
+    envelope.nitrous(.5f);
+    envelope.render(block,1);
+    assert(block.back()==0);
+    envelope.nitrous(1);
+    int middle=0;
+    for(int i=1;i<=58;++i) {
+        envelope.render(block,1);
+        if(i==1)assert(block.front()==0 && block.back()<130);
+        if(i==28)middle=block.back();
+    }
+    assert(std::abs(2*middle-block.back())<100);
+    envelope.nitrous(.5f);
+    for(int i=0;i<60;++i)envelope.render(block,1);
+    assert(block.back()==0);
     auto layerPower=[&](unsigned sample,bool onRelease){
         Bank solo=bank;
         for(auto& s:solo[2])if(s.number!=int(sample))std::fill(s.data.begin(),s.data.end(),0);
@@ -46,7 +64,7 @@ int main(int argc,char** argv) {
     };
     double boost=drive(1,375);
     double coast=drive(.5f,200);
-    assert(coast>100 && boost>coast*9);
+    assert(boost>100 && coast==0);
     assert(drive(1,125)>coast*9);
     drive(0,150);
     assert(!mixer.active());

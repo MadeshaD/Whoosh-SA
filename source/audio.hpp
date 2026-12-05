@@ -8,6 +8,7 @@ void start(const std::wstring& root);
 void windVolume(float gain);
 void speed(float metresPerSecond);
 void level(float gain);
+bool passReady();
 bool nitrousReady();
 void nitrous(float power);
 void silence();

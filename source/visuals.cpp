@@ -6,11 +6,19 @@
 #include "detector.hpp"
 #include "visuals.hpp"
 #include "game.hpp"
+#include "body_render.hpp"
 #include "exhaust.hpp"
 #include "motion.hpp"
-#include "carbonblur.hpp"
+#include "wanted_shader.hpp"
 
 #include <string>
+
+namespace whoosh::visuals::body {
+std::array<ScenePose,256> scenePoses;
+std::array<unsigned,scenePoses.size()> activeSlots;
+unsigned activeCount;
+bool sceneActive;
+}
 
 namespace whoosh::visuals {
 namespace {
@@ -43,6 +51,44 @@ uintptr_t effectRaster(DWORD now,const char* name);
 const char* blurStage="inactive";
 HRESULT blurResult{};
 unsigned blurFrames{},windFrames{},lampFrames{};
+WantedTransition wanted;
+bool copyScene(uintptr_t camera,uintptr_t source,uintptr_t buffer) {
+    call<void*>(0x7EE180,camera);
+    bool copied=false;
+    if(call<void*>(0x7FB060,buffer)) {
+        copied=call<void*>(0x7FAF50,source,0,0)!=nullptr;
+        call<void*>(0x7FB110);
+    }
+    return call<int>(0x619450,camera) && copied;
+}
+
+void wantedFlash() {
+    static uintptr_t capture{};
+    static int width{},height{};
+    if(!settings.wantedFlash && !capture)return;
+    const auto player=settings.wantedFlash && gameplay() ? call<uintptr_t>(0x56e210,-1) : 0;
+    auto police=player ? call<uintptr_t>(0x56e230,-1) : 0;
+    const auto look=wanted.step(player,police ? read<int>(police+0x2c) : -1,
+                                read<DWORD>(0xb7cb84),GetTickCount());
+    if(!wanted.running) {
+        if(capture){call<int>(0x7fb020,capture);capture=0;}
+        width=height=0;
+        return;
+    }
+    const auto camera=read<uintptr_t>(0xC1703C);
+    const auto source=camera ? read<uintptr_t>(camera+0x60) : 0;
+    if(!source)return;
+    const int w=read<int>(source+12),h=read<int>(source+16);
+    if(w<=0 || h<=0)return;
+    // Keep the GTA front buffer available to trails and other post effects.
+    if(width!=w || height!=h) {
+        if(capture)call<int>(0x7fb020,capture);
+        capture=call<uintptr_t>(0x7fb230,w,h,32,0x0505);
+        width=w;height=h;
+    }
+    if(capture && copyScene(camera,source,capture))
+        gradeWanted(capture,w,h,read<int>(capture+12),read<int>(capture+16),look);
+}
 void motionBlur(float strength,uintptr_t car) {
     blurResult=S_OK;
     blurStage="below speed threshold";
@@ -89,13 +135,7 @@ void motionBlur(float strength,uintptr_t car) {
     }
     // Follow the game's camera update sequence for copying the current scene.
     blurStage="copy current scene";
-    call<void*>(0x7EE180,camera);
-    bool copied=false;
-    if(call<void*>(0x7FB060,buffer)) {
-        copied=call<void*>(0x7FAF50,source,0,0)!=nullptr;
-        call<void*>(0x7FB110);
-    }
-    if(!call<int>(0x619450,camera) || !copied)return;
+    if(!copyScene(camera,source,buffer))return;
     const bool useCarbon=settings.blur==2;
     const float normalizedSpeed=std::clamp((speed*50.f-10.f)/120.f,0.f,.5f);
     const float exposure=useCarbon ? .024f*normalizedSpeed*(1+boostBlend)*settings.strength
@@ -197,7 +237,7 @@ size_t nextWind{};
 Vec lastWindOrigin{};
 DWORD windTick{};
 unsigned windPhase{};
-bool windActive{};
+bool windActive{},windVisible{};
 uint32_t windSeed=0xdeadbeef;
 float windRandom(float range) {
     const uint32_t sample=windSeed%0x7fffffff;
@@ -212,12 +252,12 @@ Vec windPosition(Vec start,Vec velocity,float age) {
     return point;
 }
 void clearTrails() {
-    tracks={};windParticles={};windActive=false;
+    tracks={};windParticles={};windActive=windVisible=false;
 }
 void updateWind(Vec origin,float speed,Vec velocity,DWORD now) {
     if(windActive && length(origin-lastWindOrigin)>20.f)clearTrails();
     lastWindOrigin=origin;
-    if(!settings.wind || settings.windOpacity<=0 || speed<settings.windStart) {
+    if(speed<settings.windStart) {
         windActive=false;
         return;
     }
@@ -227,6 +267,7 @@ void updateWind(Vec origin,float speed,Vec velocity,DWORD now) {
     windActive=true;
     if(windPhase<1000)return;
     windPhase%=1000;
+    windVisible=true;
     const float intensity=.10f+.65f*unitRange((speed-settings.windStart)/settings.windStart);
     const uint32_t color=(uint32_t(42.f*1.15f*intensity*settings.windOpacity)<<24)|0xa3ffd8u;
     Vec drift={-.3f*velocity.x,-.3f*velocity.y,-.1f*velocity.z-1.f};
@@ -244,7 +285,7 @@ void updateTrails(uintptr_t car,float speed,bool nitro,DWORD now) {
     auto matrix=read<uintptr_t>(car+0x14);
     if(!matrix){clearTrails();return;}
     Vec origin=read<Vec>(matrix+48);
-    updateWind(origin,speed,read<Vec>(car+0x44)*50.f,now);
+    if(settings.wind && settings.windOpacity>0)updateWind(origin,speed,read<Vec>(car+0x44)*50.f,now);
     if(!settings.lights || !nitro) {
         if(tracks[0].radius || tracks[1].radius) tracks={};
         return;
@@ -335,8 +376,9 @@ void flushSprites() {
     for(size_t i=0;i<count;++i)call<int>(set,states[i],saved[i]);
 }
 void drawLamps(uintptr_t m) {
+    if(!m)return;
     auto raster=effectRaster(lastTick,"HEADLIGHTGLOW");
-    if(!m || !raster)return;
+    if(!raster)return;
     Vec right=read<Vec>(m),up=read<Vec>(m+16);
     for(const auto& lamp:tracks) {
         if(!lamp.radius)continue;
@@ -396,12 +438,10 @@ struct ExhaustHistory {
 ExhaustHistory exhaustHistory;
 void drawExhaust(uintptr_t car,DWORD now,float power,uintptr_t view) {
     auto& history=exhaustHistory;
-    exhaustOwner=0;
-    if(!settings.exhaust || !nitroVehicle(car) || (read<unsigned>(car+0x40)&0x08000100u)){
+    if(read<unsigned>(car+0x40)&0x08000100u){
         history.car=0;return;
     }
     const bool installed=(read<unsigned>(car+0x38c)&0x80000u)!=0;
-    if(!installed && (history.car!=car || !history.car))return;
     auto modelId=read<unsigned short>(car+0x22);
     auto model=modelId<20000 ? read<uintptr_t>(0xA9B0C8+modelId*4) : 0;
     auto dummies=model?read<uintptr_t>(model+0x5c):0;
@@ -525,7 +565,7 @@ void drawTracks(DWORD now,uintptr_t view) {
     constexpr float v0=191.f/255,v1=223.f/255;
     uintptr_t raster=0;
     unsigned used=0;
-    for(auto& w:windParticles) {
+    if(windVisible)for(auto& w:windParticles) {
         if(!w.color)continue;
         float age=w.ageAtBirth+float(now-w.born)*.001f;
         if(age>windLife){w.color=0;continue;}
@@ -538,6 +578,7 @@ void drawTracks(DWORD now,uintptr_t view) {
         Vertex vertices[]={p,q,r,p,r,t};
         if(raster)queueSprite(vertices,(p.position+r.position)*.5f,raster,2);
     }
+    windVisible=used!=0;
     if(used && raster)++windFrames;
     if(tracks[0].radius || tracks[1].radius){++lampFrames;drawLamps(view);}
 }
@@ -545,12 +586,15 @@ void drawTracks(DWORD now,uintptr_t view) {
 struct Light {Vec pos;float size,range,pull;unsigned rgb,alpha;bool below;};
 std::array<Light,512> lights;
 unsigned lightCount{},flareFrames{};
-uintptr_t previousCorona[2]{};
+uintptr_t previousCorona[5]{};
 template<unsigned kind>
 void __cdecl observeLight(uint32_t id,uintptr_t entity,unsigned r,unsigned g,unsigned b,unsigned alpha,
     const Vec* pos,float size,float range,uintptr_t textureOrType,unsigned flare,unsigned reflection,
     unsigned los,unsigned trail,float angle,unsigned neon,float pull,unsigned full,float fade,unsigned below,unsigned core) {
-    if(drivingNow && settings.flares && pos && !entity) {
+    Vec adjusted;
+    if constexpr(kind>=2) {
+        if(entity && pos) {adjusted=body::lampOffset(entity,*pos);pos=&adjusted;}
+    } else if(drivingNow && settings.flares && pos && !entity) {
         unsigned rgb=((r&255)<<16)|((g&255)<<8)|(b&255);
         if(lightCount<lights.size() && rgb && (alpha&255) && size>0 && range>0)
             lights[lightCount++]={*pos,size,range,pull,rgb,alpha&255,(below&255)!=0};
@@ -599,24 +643,20 @@ uintptr_t effectRaster(DWORD now,const char* name) {
     return raster;
 }
 // Project through the same GTA function and with the same near pull as the native light sprite.
-void streetFlares(uintptr_t car,DWORD now) {
-    if(!settings.flares)return;
+void streetFlares(Vec velocity,float roadSpeed,DWORD now) {
+    if(!lightCount || !(roadSpeed>12.5f) || !std::isfinite(roadSpeed))return;
     auto camera=read<uintptr_t>(0xC1703C);
     auto frame=camera?read<uintptr_t>(camera+4):0;
     auto matrix=frame?call<uintptr_t>(0x7F0990,frame):0;
     auto target=camera?read<uintptr_t>(camera+0x60):0;
     if(!matrix || !target)return;
-    auto raster=effectRaster(now,"STREAKFLARES_I");
-    if(!raster)return;
-    Vec velocity=read<Vec>(car+0x44);
-    float travel=length(velocity);
-    if(!std::isfinite(travel))return;
-    float alignment=travel>.001f?1.f-unitRange(std::abs(dot(velocity,read<Vec>(matrix)))/travel):0;
-    float roadSpeed=travel*50.f;
+    float alignment=1.f-unitRange(std::abs(dot(velocity,read<Vec>(matrix)))/roadSpeed);
     float onset=smooth((roadSpeed-12.5f)/15.f);
     float speed=(roadSpeed+20.f*boostBlend)*alignment;
     float brightness=onset*unitRange(speed/95.f);
     if(brightness<.02f)return;
+    auto raster=effectRaster(now,"STREAKFLARES_I");
+    if(!raster)return;
     float back=onset*(3.f+45.f*unitRange(speed/140.f));
     float width=float(read<int>(target+12)),height=float(read<int>(target+16));
     float nearZ=read<float>(camera+0x80),farZ=read<float>(camera+0x84);
@@ -679,6 +719,15 @@ void streetFlares(uintptr_t car,DWORD now) {
 }
 
 bool redirect(uintptr_t site,uintptr_t dest);
+uintptr_t sceneDraw{},hudDraw{};
+void beginSceneDraw() {
+    body::sceneActive=body::enabled;
+    call<void>(sceneDraw);
+}
+void finishSceneDraw() {
+    body::finishScene();
+    call<void>(hudDraw);
+}
 void installExhaustDispatch() {
     constexpr uintptr_t sites[]={0x6a405a,0x6a406b,0x6a40e1};
     // Inspect after ASI startup. Forward the extension's existing bike handler.
@@ -700,40 +749,53 @@ void installExhaustDispatch() {
 void render() {
     static const bool initialized=(installExhaustDispatch(),true);
     (void)initialized;
-    uintptr_t car=drivingNow?call<uintptr_t>(0x56E0D0,-1,false):0;
-    float strength=0;
-    replaceNative=car && settings.blur && settings.strength>0;
+    const bool blur=settings.blur && settings.strength>0;
+    const bool wind=settings.wind && settings.windOpacity>0;
+    const bool vehicleEffects=blur || wind || settings.lights || settings.exhaust || settings.flares;
+    const auto car=drivingNow && vehicleEffects ? call<uintptr_t>(0x56E0D0,-1,false) : 0;
+    float strength=0,speed=0;
+    Vec velocity{};
+    replaceNative=car && blur;
+    exhaustOwner=0;
     if(car) {
-        float speed=length(read<Vec>(car+0x44))*50.f;
-        bool nitro=nitroActive(car);
-        DWORD now=read<DWORD>(0xB7CB84);
+        velocity=read<Vec>(car+0x44)*50.f;
+        speed=length(velocity);
+        const bool nitro=(blur || settings.lights || settings.flares) && nitroActive(car);
+        const DWORD now=read<DWORD>(0xB7CB84);
         if(lastCar!=car || now-lastTick>250){boostBlend=0;mwReleaseSeconds=5.f;clearTrails();}
-        mwReleaseSeconds=nitro?0.f:std::min(5.f,mwReleaseSeconds+float(now-lastTick)*.001f);
-        boostBlend=nitro?1.f:std::max(0.f,boostBlend-.005f*float(now-lastTick));
+        const auto elapsed=now-lastTick;
         lastTick=now;
+        if(blur || settings.flares) {
+            mwReleaseSeconds=nitro?0.f:std::min(5.f,mwReleaseSeconds+float(elapsed)*.001f);
+            boostBlend=nitro?1.f:std::max(0.f,boostBlend-.005f*float(elapsed));
+        }
         if(std::isfinite(speed)) {
-            strength=settings.strength*blurDrive(settings.blur==2,speed,boostBlend);
-            if(settings.blur==1) {
-                float pulse=mwNitro(mwReleaseSeconds);
-                strength=settings.strength*std::max(blurDrive(false,speed,0),pulse*boostBlend*unitRange(speed/18.f));
+            if(blur && settings.blur==1)
+                strength=settings.strength*std::max(blurDrive(false,speed,0),mwNitro(mwReleaseSeconds)*boostBlend*unitRange(speed/18.f));
+            else if(blur)strength=settings.strength*blurDrive(true,speed,boostBlend);
+            if(wind || (settings.lights && nitro) || tracks[0].radius || tracks[1].radius)
+                updateTrails(car,speed,nitro,now);
+            const bool trails=windVisible || tracks[0].radius || tracks[1].radius;
+            const bool exhaust=settings.exhaust && nitroVehicle(car) &&
+                ((read<unsigned>(car+0x38c)&0x80000u) || exhaustHistory.car==car);
+            if(trails || exhaust) {
+                const auto camera=read<uintptr_t>(0xC1703C);
+                const auto frame=camera?read<uintptr_t>(camera+4):0;
+                const auto view=frame?call<uintptr_t>(0x7F0990,frame):0;
+                cameraAxis=view?read<Vec>(view+32):Vec{};
+                spriteCount=0;
+                if(trails)drawTracks(now,view);
+                if(exhaust)drawExhaust(car,now,nitroPower(car),view);
+                if(view)flushSprites();
             }
-            updateTrails(car,speed,nitro,now);
-            auto camera=read<uintptr_t>(0xC1703C);
-            auto frame=camera?read<uintptr_t>(camera+4):0;
-            auto view=frame?call<uintptr_t>(0x7F0990,frame):0;
-            cameraAxis=view?read<Vec>(view+32):Vec{};
-            spriteCount=0;
-            drawTracks(now,view);
-            drawExhaust(car,now,nitroPower(car),view);
-            if(view)flushSprites();
         }
     }
-    if(!car)exhaustOwner=0;
     lastCar=car;
     call<void>(originalRender);
     if(replaceNative)motionBlur(strength,car);
     else blurStage="inactive";
-    if(car)streetFlares(car,lastTick);
+    if(car && settings.flares)streetFlares(velocity,speed,lastTick);
+    wantedFlash();
     lightCount=0;
     replaceNative=false;
 }
@@ -761,8 +823,14 @@ void report(FILE* file) {
                  blurStage,static_cast<unsigned long>(blurResult),blurFrames,windFrames,lampFrames,flareFrames);
 }
 void configure(Options value){
-    if(!value.wind || value.windOpacity<=0) { windParticles={}; windActive=false; }
+    if(!value.wind || value.windOpacity<=0) { windParticles={}; windActive=windVisible=false; }
+    if(!value.lights)tracks={};
+    if(!value.exhaust){exhaustHistory.car=0;exhaustOwner=0;}
     if(settings.exhaustSmoke && !value.exhaustSmoke)exhaustHistory.streams[2]={};
+    if(!value.wantedFlash)wanted={};
+    if(body::enabled!=value.bodyMotion)body::history={};
+    body::enabled=value.bodyMotion;
+    body::hopGain=value.wheelHopGain;
     settings=value;
 }
 void driving(bool active){drivingNow=active;}
@@ -771,6 +839,20 @@ void install() {
     if(read<BYTE>(effectCall)!=0xe8 || read<unsigned>(effectCall+5)!=0xb6f0b8a1u)return;
     originalRender=effectCall+5+read<int32_t>(effectCall+1);
     if(!redirect(effectCall,reinterpret_cast<uintptr_t>(render)))return;
+    constexpr uintptr_t sceneSite=0x53eabf,hudSite=0x53eb12;
+    if(read<BYTE>(sceneSite)==0xe8 && read<BYTE>(hudSite)==0xe8) {
+        sceneDraw=sceneSite+5+read<int32_t>(sceneSite+1);
+        hudDraw=hudSite+5+read<int32_t>(hudSite+1);
+        if(redirect(hudSite,reinterpret_cast<uintptr_t>(finishSceneDraw)))
+            redirect(sceneSite,reinterpret_cast<uintptr_t>(beginSceneDraw));
+    }
+    // Enclose opaque and alpha atomics in the same scoped chassis transform.
+    for(const uintptr_t site:{0x553c52u,0x553cb8u,0x553d8fu,0x732c48u})
+        if(read<uint8_t>(site)==0xe8 && site+5+read<int32_t>(site+1)==0x553260)
+            redirect(site,reinterpret_cast<uintptr_t>(body::render));
+    if(read<BYTE>(0x6e0d01)==0xe8 && 0x6e0d06+read<int32_t>(0x6e0d02)==0x6fc580)hookEmitter<2>(0x6e0d01);
+    if(read<BYTE>(0x6e0df7)==0xe8 && 0x6e0dfc+read<int32_t>(0x6e0df8)==0x6fc580)hookEmitter<3>(0x6e0df7);
+    if(read<BYTE>(0x6e1a2d)==0xe8 && 0x6e1a32+read<int32_t>(0x6e1a2e)==0x6fc580)hookEmitter<4>(0x6e1a2d);
     if(read<uint32_t>(0x6fd033)==0xeb54c483)hookEmitter<0>(0x6fd02e);
     if(read<uint32_t>(0x49dd51)==0x8314468b)hookEmitter<1>(0x49dd4c);
     if(read<BYTE>(speedCall)==0xe8 && speedCall+5+read<int32_t>(speedCall+1)==0x7030a0)

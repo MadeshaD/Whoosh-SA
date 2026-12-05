@@ -1,5 +1,6 @@
 #pragma once
 #include "detector.hpp"
+#include "gear.hpp"
 #include <cstring>
 
 namespace whoosh {
@@ -8,6 +9,26 @@ template<class T> T read(uintptr_t p) {
     std::memcpy(&v,reinterpret_cast<const void*>(p),sizeof(v));
     return v;
 }
+struct EngineShift { uintptr_t car{}; unsigned frame{}; int gear{}; };
+inline EngineShift engineShift{};
+inline bool observingEngine{};
+inline int playerShift(uintptr_t car,unsigned now) {
+    static uintptr_t vehicle{};
+    static unsigned tick{};
+    static GearSample previous{};
+    static int event{};
+    if(car==vehicle && now==tick)return event;
+    const GearSample current{read<uint8_t>(car+0x4b4),read<uint8_t>(car+0x1e2),read<uint8_t>(car+0x1e1)};
+    const bool fresh=car==vehicle && now-tick<=200;
+    const bool ready=engineShift.car==car && read<unsigned>(0xb7cb4c)-engineShift.frame<=1;
+    event=gearChange(fresh ? previous : GearSample{},current,ready ? engineShift.gear : 0,observingEngine);
+    engineShift={};
+    vehicle=car;
+    previous=current;
+    tick=now;
+    return event;
+}
+using Nearby=void(__cdecl*)(const Vec&,float,bool,short*,short,uintptr_t*,bool,bool,bool,bool,bool);
 struct ColPoint { Vec position; float pad; Vec normal; uint8_t rest[16]; };
 static_assert(sizeof(ColPoint)==44);
 using Trace=bool(__cdecl*)(const Vec&,const Vec&,ColPoint&,uintptr_t&,

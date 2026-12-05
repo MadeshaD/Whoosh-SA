@@ -8,12 +8,43 @@ struct ChaseBody {
     Vec local(Vec d) const { return {dot(d,right),dot(d,forward),dot(d,up)}; }
 };
 struct ChaseLens { float nearZ, halfWidth, halfHeight; };
+// The NFS vehicle-camera check uses a rounded roof over a padded footprint.
+// Both PC movers use the fourth powers of normalized lateral/longitudinal distance.
+inline float trafficRoof(Vec local,Vec half,float upZ) {
+    constexpr float pad=.85f;
+    if(!(half.x>0 && half.y>0 && half.z>0 && upZ>0) || std::abs(local.z)>2*(half.z+pad))return 0;
+    float x=local.x/(half.x+pad),y=local.y/(half.y+pad);
+    if(std::abs(x)>=1 || std::abs(y)>=1)return 0;
+    x*=x;y*=y;
+    const float h=1-x*x-y*y;
+    if(h<=0)return 0;
+    const float dz=((half.z+pad)*std::sqrt(std::sqrt(h))-local.z)*upZ;
+    return dz>0 && dz<std::hypot(half.x+pad,half.y+pad) ? dz : 0;
+}
+// MW 0x47c440 / Carbon 0x48ce70. The mover adds a direction to camera up.
+inline Vec trafficInfluence(Vec delta,Vec forward,float speed,Vec other,float& nearest2) {
+    const float d2=dot(delta,delta);
+    if(d2<=.64f || d2>=36.f)return {};
+    const Vec direction=delta*(1/std::sqrt(d2));
+    if(dot(direction,forward)<=.5f)return {};
+    const float along=dot(other,forward);
+    const float closing=speed-along;
+    if(closing<=2 || along*along<.5f*dot(other,other) || std::abs(along)<.1f)return {};
+    // Short, fast passes spend fewer frames in the forward cone.
+    // Scale their excitation before the cubic filter integrates the encounter.
+    const float rate=std::min((closing-2)/38.f,2.f);
+    nearest2=std::min(nearest2,d2);
+    const float edge=unitRange((36.f-d2)/9.f);
+    return direction*(std::min(1.f,4.84f/d2)*edge*edge*(3-2*edge)*rate*std::sqrt(rate));
+}
 struct ChaseHit { Vec point, normal; };
 struct ChaseTravel {
     Vec previousPivot{}, previousEye{}, relief{};
     float radius{};
     bool limited{};
     bool valid{};
+    float previewTime{};
+    Vec previewStart{}, previewEnd{};
 };
 
 inline std::array<Vec,4> nearCorners(const Pose& pose,ChaseLens lens) {
@@ -105,6 +136,7 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
     };
     const float available=clearance(pivot,outward,false);
     float radius=available;
+    float previewTime=0;
     if(travel.valid && dt>0) {
         const Vec shift=pivot-travel.previousPivot;
         const Vec eyeShift=desired.eye-travel.previousEye;
@@ -116,7 +148,17 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
             const float steps=std::min(.14f/dt,2.f/speedStep);
             const Vec predicted=offset+(eyeShift-shift)*steps;
             const float d=length(predicted);
-            if(d>.01f) target=std::min(target,clearance(pivot+shift*steps,predicted*(1.f/d),true));
+            const Vec start=pivot+shift*steps, end=start+predicted;
+            const Vec ds=start-travel.previewStart, de=end-travel.previewEnd;
+            previewTime=travel.previewTime-dt;
+            if(d>.01f && (previewTime<=0 || travel.limited || available<reach ||
+                          dot(ds,ds)>1 || dot(de,de)>1)) {
+                target=std::min(target,clearance(start,predicted*(1.f/d),true));
+                // Only an empty forecast can be reused. Actual clearance is tested every frame.
+                previewTime=target>=reach ? .05f : 0.f;
+                travel.previewStart=start;
+                travel.previewEnd=end;
+            }
         }
         const float rate=target<travel.radius ? 15.f : 6.f;
         if(target<reach-.001f || travel.limited)
@@ -181,7 +223,8 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
         relief=relief*fraction;
         eye=eye+relief;
     }
-    travel={pivot,desired.eye,relief,radius,radius<reach-.01f,true};
+    travel={pivot,desired.eye,relief,radius,radius<reach-.01f,true,previewTime,
+            travel.previewStart,travel.previewEnd};
     // The pivot rays taper towards the vehicle. At a narrow edge a corner of
     // the full-size near plane can still touch the wall. Slide locally along
     // its normal, keeping the requested orientation throughout.

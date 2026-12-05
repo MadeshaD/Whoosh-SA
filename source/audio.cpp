@@ -117,9 +117,9 @@ public:
     bool fill(Mixer& mixer,float gain) {
         if(error.load())return false;
         XAUDIO2_VOICE_STATE state{};voice->GetState(&state,XAUDIO2_VOICE_NOSAMPLESPLAYED);
-        for(unsigned queued=state.BuffersQueued;queued<numBlocks;++queued) {
+        for(unsigned queued=state.BuffersQueued;queued<numBlocks && mixer.active();++queued) {
             auto& block=pcm[next];
-            if(mixer.active())mixer.render(block,gain);else block.fill(0);
+            mixer.render(block,gain);
             XAUDIO2_BUFFER buffer{};buffer.AudioBytes=sizeof(block);buffer.pAudioData=reinterpret_cast<BYTE*>(block.data());
             if(FAILED(voice->SubmitSourceBuffer(&buffer)))return false;
             next=(next+1)%numBlocks;
@@ -201,7 +201,7 @@ void Output::loop() {
                 if(current!=previous){mixer.clear();previous=current;}
                 drain(mixer,current);
                 if(!primary.fill(mixer,master.load(std::memory_order_relaxed)))break;
-                if(WaitForMultipleObjects(2,waiters,FALSE,100)==WAIT_FAILED)break;
+                if(WaitForMultipleObjects(2,waiters,FALSE,INFINITE)==WAIT_FAILED)break;
             }
         }
     }
@@ -217,16 +217,17 @@ void Output::loop() {
         }
         drain(mixer,current);
         if(!device)mixer.clear();
-        for(unsigned i=0;device && i<numBlocks;i++) {
+        for(unsigned i=0;device && i<numBlocks && mixer.active();i++) {
             auto& b=blocks[nextBlock];
             if(b.queued && !(b.header.dwFlags&WHDR_DONE))break;
-            if(mixer.active())mixer.render(b.pcm,master.load(std::memory_order_relaxed));else b.pcm.fill(0);
+            mixer.render(b.pcm,master.load(std::memory_order_relaxed));
             if(waveOutWrite(device,&b.header,sizeof(b.header))!=MMSYSERR_NOERROR) {
                 deviceOpen=false;close();failed=true;retryAfter=now+1500;break;
             }
             b.queued=true; nextBlock=(nextBlock+1)%numBlocks;
         }
-        if(WaitForMultipleObjects(2,waiters,FALSE,INFINITE)==WAIT_FAILED)break;
+        const DWORD wait=device ? INFINITE : DWORD(std::max<LONG>(0,LONG(retryAfter-GetTickCount())));
+        if(WaitForMultipleObjects(2,waiters,FALSE,wait)==WAIT_FAILED)break;
     }
 }
 DWORD WINAPI run(void*) {
@@ -239,8 +240,12 @@ void report(FILE* file) {
     std::fprintf(file,"Audio=%s WhooshWAVs=%u WindWAVs=%u WindSpeedRatio=%.2f NitrousBankReady=%d NitrousPlayingRequested=%d\n",
                  backend.load(),whooshFiles.load(),windFiles.load(),speedRatio.load(),int(nitroLoaded.load()),int(nitroRequested.load()*100));
 }
-void speed(float v) { speedRatio.store(std::isfinite(v) && v>=2?unitRange(v/40.f):0,std::memory_order_relaxed); }
-void windVolume(float gain) { windGain.store(gain,std::memory_order_relaxed); }
+void speed(float v) {
+    const float ratio=std::isfinite(v) && v>=2 ? unitRange(v/40.f) : 0;
+    if(speedRatio.exchange(ratio,std::memory_order_relaxed)==0 && ratio>0 &&
+       windGain.load(std::memory_order_relaxed)>0 && wake)SetEvent(wake);
+}
+void windVolume(float gain) { if(windGain.exchange(gain,std::memory_order_relaxed)!=gain && wake)SetEvent(wake); }
 void start(const std::wstring& root) {
     if(wake)return;
     path=root; wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -250,6 +255,7 @@ void start(const std::wstring& root) {
     else {CloseHandle(wake);wake=nullptr;}
 }
 void level(float gain) { master.store(unitRange(gain),std::memory_order_relaxed); }
+bool passReady() {return whooshFiles.load(std::memory_order_relaxed)>0 && deviceOpen.load(std::memory_order_relaxed);}
 bool nitrousReady() {return nitroLoaded && deviceOpen;}
 void nitrous(float power) {if(nitroRequested.exchange(power)!=power && wake)SetEvent(wake);}
 void silence() { nitrous(false);speed(0);if(wake){++epoch;SetEvent(wake);} }

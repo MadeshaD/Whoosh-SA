@@ -179,6 +179,40 @@ void chaseCollision() {
     }
     assert(near(radius,6.f,.012f));
 }
+// A moving obstacle entering the live boom must clip on the first frame,
+// even while a recent clear prediction is being reused.
+void obstacleDuringClearPreview() {
+    const ChaseLens lens{.25f,.8f,.5f};
+    ChaseTravel travel;
+    int forecasts=0;
+    for(int frame=0;frame<32;++frame) {
+        const Vec pivot{frame*.05f,0,1};
+        const Placement view{pivot,pivot+Vec{0,-6,0},pivot,{0,0,1}};
+        auto cast=[&](Vec a,Vec b,ChaseHit& hit) {
+            if(a.x>pivot.x+.1f && b.y<-5.f)++forecasts;
+            if(frame!=2 || a.y<=-2 || b.y>=-2)return false;
+            hit={a+(b-a)*((-2-a.y)/(b.y-a.y)),{0,1,0}};
+            return true;
+        };
+        const auto pose=resolveChase(view,{},lens,travel,1.f/60,cast);
+        if(frame==2)assert(pose.position.y>-2);
+    }
+    assert(forecasts>0);
+    // Retraction stays live, so measure query cadence separately in clear space.
+    forecasts=0;
+    travel={};
+    for(int frame=0;frame<60;++frame) {
+        const Vec pivot{frame*.05f,0,1};
+        const Placement view{pivot,pivot+Vec{0,-6,0},pivot,{0,0,1}};
+        auto clear=[&](Vec a,Vec b,ChaseHit&) {
+            if(a.x>pivot.x+.1f && b.y<-5.f)++forecasts;
+            return false;
+        };
+        const auto pose=resolveChase(view,{},lens,travel,1.f/60,clear);
+        assert(near(pose.position.y,-6));
+    }
+    assert(forecasts>0 && forecasts<=5*21);
+}
 // A short wall separates the previous orbit from a clear requested view.
 void releaseAtWallEnd() {
     for(float side:{-1.f,1.f}) for(float speed:{0.f,8.f}) for(int fps:{30,60,144}) {
@@ -406,7 +440,49 @@ int main() {
     assert(cameraHandbrake(T::Automobile,true) && !cameraHandbrake(T::Automobile,false));
     assert(!cameraHandbrake(T::Helicopter,true) && !hasCarWheels(T::Bicycle));
 
-    approachWall(); recessedWall(); releaseAtWallEnd(); chaseCollision(); checkModes(); levelOrbit(); roadNoise(); orbitAndHud();
+    assert(near(trafficRoof({0,0,1},{1,2,1},1),.85f));
+    assert(trafficRoof({1.86f,0,1},{1,2,1},1)==0);
+    assert(trafficRoof({0,0,-8},{1,2,1},1)==0);
+    const auto bank=[](float side,float ahead,float player,float other) {
+        float nearest2=36;
+        return trafficInfluence({side,ahead,0},{0,1,0},player,{0,other,0},nearest2).x;
+    };
+    assert(bank(3,5.4f,35,-35)==0 && bank(3,5,35,-35)>0);
+    assert(bank(2,2,35,-35)>bank(4,4,35,-35));
+    assert(bank(2,2,35,-35)==-bank(-2,2,35,-35));
+    assert(bank(2,-2,35,-35)==0 && bank(5,5,35,-35)==0);
+    assert(bank(3,3,15,0)==0 && bank(3,3,30,31)==0 && bank(3,3,30,30)==0);
+    for(int fps:{25,60,144}) {
+        auto peak=[&](float speed,float other) {
+            Cubic filter{};
+            const float dt=1.f/fps, closing=speed-other;
+            float peak=0;
+            for(int i=0;i<3*fps;++i) {
+                const float along=closing*(1.f-i*dt);
+                const float goal=.5f*(bank(2,along+closing*dt*.25f,speed,other)+
+                                      bank(2,along+closing*dt*.75f,speed,other));
+                peak=std::max(peak,filter.advance(goal,.18f,dt));
+            }
+            return peak;
+        };
+        assert(peak(11,10)==0 && peak(15,10)>0 && peak(15,10)<peak(25,10));
+        assert(peak(25,10)<peak(40,10) && peak(10,-10)<peak(20,-20));
+    }
+    for(auto profile:{Profile::MostWanted,Profile::Carbon}) {
+        auto i=drive(profile,1,100,30);
+        Controller shifting,steady;
+        i.gearChange=0;
+        for(int t=0;t<3;++t){shifting.step(i);steady.step(i);}
+        bool positive=false,negative=false;
+        for(int t=0;t<160;++t){
+            i.gearChange=t==0 ? 3 : 0;float eye=shifting.step(i).shift;
+            i.gearChange=0;float delta=eye-steady.step(i).shift;
+            positive|=delta>.01f;negative|=delta<-.01f;
+            if(t>(profile==Profile::Carbon ? 70 : 152))assert(near(delta,0));
+        }
+        assert(positive && negative==(profile==Profile::MostWanted));
+    }
+    obstacleDuringClearPreview(); approachWall(); recessedWall(); releaseAtWallEnd(); chaseCollision(); checkModes(); levelOrbit(); roadNoise(); orbitAndHud();
     for(int fps:{25,30,60,144}) {returnDuringTurn(fps); returnSettings(fps); parkingAndLightContact(fps); regulation(fps); impulse(fps); autoFollowAndMouse(fps);}
     std::puts("Four views, two driving profiles, stock bypass, braking, impact envelope, road noise, orbit, clipping and HUD verified.");
 }

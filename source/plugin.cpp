@@ -12,7 +12,6 @@
 using namespace whoosh;
 namespace {
 static_assert(sizeof(void*)==4,"Build for Win32 / x86.");
-using Nearby=void(__cdecl*)(const Vec&,float,bool,short*,short,uintptr_t*,bool,bool,bool,bool,bool);
 using GetCol=uintptr_t(__thiscall*)(uintptr_t);
 using FindVehicle=uintptr_t(__cdecl*)(int,bool);
 using FindPed=uintptr_t(__cdecl*)(int);
@@ -70,10 +69,13 @@ Vec position(uintptr_t entity) {
     auto m=read<uintptr_t>(entity+0x14);
     return m?read<Vec>(m+0x30):read<Vec>(entity+4);
 }
-bool describe(uintptr_t entity,Vec along,Body& b) {
+uintptr_t collisionBox(uintptr_t entity) {
     unsigned flags=read<unsigned>(entity+0x1C);
-    if(!(flags&1) && (!(flags&0x80) || !read<uintptr_t>(entity+0x18) || read<BYTE>(entity+0x34)))return false;
-    uintptr_t col=reinterpret_cast<GetCol>(0x535300)(entity);
+    if(!(flags&1) && (!(flags&0x80) || !read<uintptr_t>(entity+0x18) || read<BYTE>(entity+0x34)))return 0;
+    return reinterpret_cast<GetCol>(0x535300)(entity);
+}
+bool describe(uintptr_t entity,Vec along,Body& b) {
+    const auto col=collisionBox(entity);
     if(!col)return false;
     Shape s; s.lo=read<Vec>(col);s.hi=read<Vec>(col+12);
     uintptr_t m=read<uintptr_t>(entity+0x14);
@@ -113,14 +115,20 @@ public:
     bool trace(Vec a,Vec b,Hit& h) override {
         ColPoint hit{};uintptr_t entity{};
         if(!reinterpret_cast<Trace>(0x56BA00)(a,b,hit,entity,true,false,false,true,true,false,false,false) || !entity)return false;
-        Body dummy{}; bool compact=describe(entity,{1,0,0},dummy);
-        h={hit.position,hit.normal,entity,compact,compact && dummy.sign};
+        bool compact=false,sign=false;
+        if(const auto col=collisionBox(entity)) {
+            const Vec span=read<Vec>(col+12)-read<Vec>(col);
+            sign=(read<BYTE>(entity+0x36)&7)!=2 && overheadPanel(span);
+            compact=compactBox(span,sign);
+        }
+        h={hit.position,hit.normal,entity,compact,compact && sign};
         return true;
     }
 };
-float option(const wchar_t* section,const wchar_t* key,float fallback,float lo,float hi) {
+float option(const wchar_t* section,const wchar_t* key,float fallback,float lo,float hi,const wchar_t* previous=nullptr) {
     wchar_t buf[64];
     if(!GetPrivateProfileStringW(section,key,L"",buf,64,ini.c_str()) &&
+       !(previous && GetPrivateProfileStringW(previous,key,L"",buf,64,ini.c_str())) &&
        !GetPrivateProfileStringW(L"Whoosh",key,L"",buf,64,ini.c_str()))return fallback;
     wchar_t* tail=nullptr;float v=std::wcstof(buf,&tail);
     return tail!=buf && *tail==L'\0' && std::isfinite(v)?std::clamp(v,lo,hi):fallback;
@@ -140,24 +148,27 @@ void reload() {
     const bool hudShake=option(L"Camera",L"HUDShake",1,0,1)!=0;
     const bool windEnabled=option(L"WindAudio",L"WindEnabled",1,0,1)!=0;
     camera::select(enabled ? static_cast<camera::Profile>(profile) : camera::Profile::Native, option(L"Camera",L"CameraFOVFactor",1,.65f,1.5f),
-        {option(L"Camera",L"CameraBoats",1,0,1)!=0, option(L"Camera",L"CameraMotorcycles",1,0,1)!=0,
-        option(L"Camera",L"CameraPlanes",1,0,1)!=0, option(L"Camera",L"CameraHelicopters",1,0,1)!=0,
-         option(L"Camera",L"CameraTrains",0,0,1)!=0}, option(L"Camera",L"CameraReturnTimeout",1,0,10),
+        {option(L"CameraVehicles",L"CameraBoats",1,0,1,L"Camera")!=0, option(L"CameraVehicles",L"CameraMotorcycles",1,0,1,L"Camera")!=0,
+        option(L"CameraVehicles",L"CameraPlanes",1,0,1,L"Camera")!=0, option(L"CameraVehicles",L"CameraHelicopters",1,0,1,L"Camera")!=0,
+         option(L"CameraVehicles",L"CameraTrains",0,0,1,L"Camera")!=0}, option(L"Camera",L"CameraReturnTimeout",1,0,10),
         option(L"Camera",L"CameraReturnSpeed",2,.5f,5),hudShake,
-        {option(L"Camera",L"CameraRoofAnchor",0,0,1)!=0,
-         option(L"Camera",L"CameraRoofHeight",0,-5,10),
-         option(L"Camera",L"CameraRoofDistance",0,-5,20),
-         option(L"Camera",L"CameraRoofPitch",0,-45,45)});
+        {option(L"CameraRoof",L"CameraRoofAnchor",0,0,1,L"Camera")!=0,
+         option(L"CameraRoof",L"CameraRoofHeight",0,-5,10,L"Camera"),
+         option(L"CameraRoof",L"CameraRoofDistance",0,-5,20,L"Camera"),
+         option(L"CameraRoof",L"CameraRoofPitch",0,-45,45,L"Camera")});
     useNitrousAudio=option(L"Nitrous",L"NitrousAudio",1,0,1)!=0;
-    if(!enabled || !useNitrousAudio || settingGain<=0){replacementOwner=0;audio::nitrous(false);}
     Settings cfg;
     cfg.minimumKmh=option(L"Whoosh",L"MinSpeedKmh",cfg.minimumKmh,5,300);
     cfg.fullKmh=std::max(cfg.minimumKmh+1,option(L"Whoosh",L"FullVolumeSpeedKmh",cfg.fullKmh,6,500));
     cfg.passMetres=option(L"Whoosh",L"PassDistance",cfg.passMetres,1.5f,15);
     cfg.roofMetres=option(L"Whoosh",L"TunnelRoofHeight",cfg.roofMetres,3,35);
     settingGain=option(L"Whoosh",L"VolumePercent",80,0,100)/100.f;
+    if(!enabled || !useNitrousAudio || settingGain<=0){replacementOwner=0;audio::nitrous(false);}
     detector.configure(cfg);
     visuals::Options fx;
+    fx.bodyMotion=enabled && option(L"Visuals",L"BodyMotion",1,0,1)!=0;
+    fx.wheelHopGain=option(L"Visuals",L"WheelHopStrengthPercent",200,0,400)/100.f;
+    fx.wantedFlash=enabled && option(L"Visuals",L"WantedFlash",1,0,1)!=0;
     fx.exhaust=option(L"Nitrous",L"NitrousExhaust",1,0,1)!=0;
     fx.exhaustSmoke=option(L"Nitrous",L"NitrousSmoke",1,0,1)!=0;
     wchar_t rgb[64]{};
@@ -166,12 +177,12 @@ void reload() {
     if(std::wcslen(digits)==6 && std::wcsspn(digits,L"0123456789abcdefABCDEF")==6)
         fx.flameRGB=int(std::wcstoul(digits,nullptr,16));
     fx.blur=int(option(L"MotionBlur",L"MotionBlur",2,0,2));
-    fx.flares=option(L"Trails",L"StreakFlares",1,0,1)!=0;
+    fx.flares=option(L"Lighting",L"StreakFlares",1,0,1,L"Trails")!=0;
     fx.strength=option(L"MotionBlur",L"MotionBlurStrength",55,0,150)/100.f;
-    fx.wind=option(L"Trails",L"WindTrails",1,0,1)!=0;
-    fx.windStart=option(L"Trails",L"WindTrailSpeedKmh",120,18,450)/3.6f;
-    fx.lights=option(L"Trails",L"NitroLightTrails",1,0,1)!=0;
-    fx.windOpacity=option(L"Trails",L"WindTrailOpacityPercent",100,0,200)/100.f;
+    fx.wind=option(L"WindTrails",L"WindTrails",1,0,1,L"Trails")!=0;
+    fx.windStart=option(L"WindTrails",L"WindTrailSpeedKmh",120,18,450,L"Trails")/3.6f;
+    fx.lights=option(L"Lighting",L"NitroLightTrails",1,0,1,L"Trails")!=0;
+    fx.windOpacity=option(L"WindTrails",L"WindTrailOpacityPercent",100,0,200,L"Trails")/100.f;
     visuals::configure(fx);
     float volume=option(L"WindAudio",L"WindVolumePercent",25,0,100)/100.f;
     audio::windVolume(windEnabled?volume:0);
@@ -180,13 +191,13 @@ void reload() {
         static bool started=false;
         if(FILE* file=_wfopen((directory+L"\\Whoosh.SA.log").c_str(),started?L"ab":L"wb")) {
             started=true;
-            std::fprintf(file,"Whoosh.SA 0.47 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
+            std::fprintf(file,"Whoosh.SA 0.62 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
                 enabled,reloadKey,profile,hudShake,fx.blur,fx.strength*100,fx.wind,fx.windOpacity*100,fx.lights,fx.flares,windEnabled,settingGain*100,cfg.passMetres,cfg.roofMetres);
             std::fclose(file);
         }
         lastReport=GetTickCount()-10000;
     }
-    if(enabled)audio::start(directory);
+    if(enabled && settingGain>0)audio::start(directory);
     else {audio::level(0);stopDriving();}
 }
 void initialize() {
@@ -203,7 +214,6 @@ void initialize() {
     reload();
 }
 void stopDriving() {
-    audio::nitrous(false);
     visuals::driving(false);
     if(wasDriving) {audio::silence();detector.reset();wasDriving=false;lastVehicle=0;}
 }
@@ -239,6 +249,7 @@ void service() {
     if(!audio::nitrousReady())replacementOwner=0;
     audio::nitrous(car==replacementOwner ? nitroPower(car) : 0.f);
     audio::speed(length(vel));
+    if(!audio::passReady()){detector.reset();return;}
     StreamedWorld world(car);
     constexpr uintptr_t camera=0xB6F028;
     Vec right{vel.y,-vel.x,0};
@@ -276,6 +287,15 @@ bool audioCall(uintptr_t at, uintptr_t target, uintptr_t handler) {
     VirtualProtect(reinterpret_cast<void*>(at+1),4,old,&old);
     return true;
 }
+// Both destinations of the successful branch at 4FC633 advance the audio
+// gear. Observing this decision avoids mistaking engine initialization for a shift.
+bool __fastcall engineGearDecision(uintptr_t entity,void*) {
+    const bool advance=reinterpret_cast<bool(__thiscall*)(uintptr_t)>(0x4f5e50)(entity);
+    const unsigned old=read<uint8_t>(entity+0xaa);
+    if(advance && old<5 && read<uint8_t>(entity+0xa5))
+        engineShift={entity-0x138,read<unsigned>(0xb7cb4c),int(old+1)};
+    return advance;
+}
 void install(HMODULE self) {
     if(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))!=0x400000)return;
     // Confirm the mapped executable layout before following any game pointers.
@@ -300,6 +320,7 @@ void install(HMODULE self) {
         nitrousHooks=audioCall(0x4fb0cd,0x4f6420,reinterpret_cast<uintptr_t>(ignition)) &&
             audioCall(0x4fb1b2,0x4fad40,reinterpret_cast<uintptr_t>(nitroLoop)) &&
             audioCall(0x4fb1d3,0x4fad40,reinterpret_cast<uintptr_t>(nitroLoop));
+        observingEngine=audioCall(0x4fc633,0x4f5e50,reinterpret_cast<uintptr_t>(engineGearDecision));
         visuals::install();
         camera::installGame();
         nextWorldLights=reinterpret_cast<WorldLights>(target);

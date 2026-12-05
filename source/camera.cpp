@@ -122,7 +122,7 @@ float drawFov(Profile profile, unsigned mode, unsigned zoom, float nativeFov) {
     if(profile==Profile::Carbon) return 71;
     return zoom==3 ? 90.f : 78.f;
 }
-float Controller::Cubic::advance(float goal, float time, float dt) {
+float Cubic::advance(float goal, float time, float dt) {
     // The original mover advances last frame's Hermite segment before setting
     // the next destination. Its derivative is measured in segment time.
     const float t=unitRange(dt/time);
@@ -182,6 +182,26 @@ Response Controller::step(const Input& in) {
         if(size==0 && speed>=45.f) size=.05f*roadLevel;
         out.hudScale+=size;
     }
+    // PC chase eye offset: MW 0x47DA8A, Carbon 0x492C01.
+    constexpr float mwShift[]{0,.2f,.13f,-.08f,-.2f,-.13f,-.07f,-.03f,0};
+    constexpr float carbonShift[]{0,.18f,.12f,0,.14f,.16f,.06f,.11f,0};
+    const float shiftLength=in.profile==Profile::Carbon ? .68f : 1.5f;
+    if(in.gearChange) {
+        shiftCarry=lastShiftOffset;
+        shiftTime=0;
+        shiftScale=in.gearChange>0 ? 1.f : .25f;
+    }
+    if(std::abs(shiftCarry)>.00001f)shiftCarry*=std::exp(-16*in.dt);
+    else shiftCarry=0;
+    if(shiftTime<shiftLength) {
+        const float u=8*shiftTime/shiftLength;
+        const unsigned k=std::min(7u,unsigned(u));
+        const auto& curve=in.profile==Profile::Carbon ? carbonShift : mwShift;
+        out.shift=mix(curve[k],curve[k+1],u-k)*shiftScale*.2f*std::max(.15f,1.f-speed*.01f);
+        shiftTime+=in.dt;
+    }
+    out.shift+=shiftCarry;
+    lastShiftOffset=out.shift;
     if(in.zoom==0) {
         // GTA supplies the bumper origin for the current vehicle.
         // The original bumper looks one metre ahead and tan(1.5 degrees) down.
@@ -343,8 +363,11 @@ Placement place(const Pose& native, const Vehicle& car, const Response& r, bool 
     const Vec vertical=normalized(cross(side,f),up);
     const Vec yawed=f*std::cos(yaw)+side*std::sin(yaw);
     const Vec direction=yawed*std::cos(pitch)+vertical*std::sin(pitch);
+    // Move the eye relative to the aim point. Translating both equally erases the pitch cue.
+    const Vec gearOffset=front*(r.shift*(bumper ? 1.f : std::abs(r.lag+r.eye)));
     p.eye=p.eye-r.shake-side*r.vibration[0]-vertical*r.vibration[1];
     p.look=p.eye+direction*distance;
+    p.eye=p.eye+gearOffset;
     return p;
 }
 Pose orient(const Placement& p, Vec clippedEye) {

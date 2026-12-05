@@ -7,6 +7,11 @@ inline bool overheadPanel(Vec span) {
     return depth>=0 && depth<=6.f && width>=4.5f && width>=2.4f*depth &&
            (span.z>=2.f || (depth<=1.5f && span.z>=.08f)) && width>=1.15f*span.z && span.z<=30.f;
 }
+inline bool compactBox(Vec span,bool sign) {
+    const float narrow=std::min(span.x,span.y),wide=std::max(span.x,span.y);
+    return !(narrow<0 || (!sign && wide>15.f) || narrow>(sign?12.f:8.5f) ||
+             (!sign && span.z<.42f) || span.z>30.f);
+}
 // A model's local collision box and its world transform. Shared by the game
 // adapter and the scene runner, including for models with an off-centre pivot.
 struct Shape {
@@ -16,7 +21,7 @@ inline bool bodyFrom(const Shape& s, Vec along, uintptr_t id, bool traffic, Vec 
     Vec span=s.hi-s.lo;
     float narrow=std::min(span.x,span.y),wide=std::max(span.x,span.y);
     bool sign=!traffic && overheadPanel(span);
-    if(narrow<0 || (!sign && wide>15.f) || narrow>(sign?12.f:8.5f) || (!sign && span.z<.42f) || span.z>30.f)return false;
+    if(!compactBox(span,sign))return false;
     Vec local=(s.lo+s.hi)*.5f,half=span*.5f;
     Vec mid=s.origin+s.x*local.x+s.y*local.y+s.z*local.z;
     float hz=std::abs(s.x.z)*half.x+std::abs(s.y.z)*half.y+std::abs(s.z.z)*half.z;

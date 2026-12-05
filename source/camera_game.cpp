@@ -24,7 +24,9 @@ struct State {
     std::array<float,4> compression{};
     Vec boxMin{},boxMax{};
     bool hasBox{};
-    float entryTime{}, previousFov{};
+    float entryTime{}, previousFov{}, trafficLift{};
+    unsigned trafficFrame{};
+    Cubic trafficX{}, trafficY{}, trafficZ{};
     Pose previousView{};
     Vec previousCentre{};
     bool switchView{}, usedRoof{};
@@ -129,6 +131,7 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
     const auto type=state.type;
     input.braking=usesRoadBrakes(type) && read<float>(car+0x4A0)>.01f;
     const bool carWheels=hasCarWheels(type);
+    if(usesRoadBrakes(type))input.gearChange=playerShift(car,read<unsigned>(0xb7cb84));
     input.grounded=carWheels && read<uint8_t>(car+0x960)>0;
     auto handling=read<uintptr_t>(car+0x384);
     if(handling) input.topSpeed=read<float>(handling+0x2C+0x5C)*50.f;
@@ -161,6 +164,65 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
     }
     if(!reset) state.entryTime=std::min(.55f,state.entryTime+dt);
     state.effect=state.controller.step(input);
+}
+void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,float dt,unsigned frame,bool liftEye) {
+    const Vec eye=placement.eye;
+    const Vec carRight=read<Vec>(matrix),forward=state.shape.forward;
+    const Vec velocity=read<Vec>(playerCar+0x44)*50.f;
+    const float speed=length(velocity);
+    const float drive=unitRange((speed-.5f)/12.f);
+    if(state.trafficFrame!=frame) {
+        state.trafficFrame=frame;
+        const Vec offset=(state.boxMin+state.boxMax)*.5f;
+        const Vec centre=state.shape.centre+carRight*offset.x+forward*offset.y+state.shape.up*offset.z;
+        const Vec heading=drive>0 ? velocity*(1/speed) : Vec{};
+        const Vec middle=(centre+eye)*.5f;
+        std::array<uintptr_t,32> candidates{};
+        short count{};
+        if(liftEye || drive>0)reinterpret_cast<Nearby>(0x564a20)(middle,14.f+length(eye-middle),false,&count,short(candidates.size()),
+                                            candidates.data(),false,true,false,false,false);
+        float lift=0,nearest2=36;
+        Vec influence{};
+        for(int i=0;i<count && i<int(candidates.size());++i) {
+            const auto other=candidates[i];
+            if(!other || other==playerCar)continue;
+            const auto m=read<uintptr_t>(other+0x14);
+            if(!m)continue;
+            const auto box=reinterpret_cast<uintptr_t(__thiscall*)(uintptr_t)>(0x535300)(other);
+            if(!box)continue;
+            const Vec x=read<Vec>(m),y=read<Vec>(m+16),up=read<Vec>(m+32),origin=read<Vec>(m+48);
+            const Vec lo=read<Vec>(box),hi=read<Vec>(box+12);
+            const Vec half=(hi-lo)*.5f,mid=(lo+hi)*.5f;
+            if(liftEye) {
+                const Vec delta=eye-origin;
+                const Vec local{dot(delta,x),dot(delta,y),dot(delta,up)};
+                lift=std::max(lift,trafficRoof(local-mid,half,up.z));
+            }
+            if(drive==0)continue;
+            const Vec otherCentre=origin+x*mid.x+y*mid.y+up*mid.z;
+            const Vec otherVelocity=read<Vec>(other+0x44)*50.f;
+            const Vec relative=otherVelocity-velocity;
+            // Sample the interval so a short close pass survives a long GTA frame.
+            for(float fraction:{.25f,.75f})
+                influence=influence+trafficInfluence(otherCentre-centre-relative*(dt*fraction),
+                                                     heading,speed,otherVelocity,nearest2)*.5f;
+        }
+        state.trafficLift+=(lift-state.trafficLift)*(1-std::exp(-41.59f*dt));
+        if(drive==0) {
+            state.trafficX={};state.trafficY={};state.trafficZ={};
+        } else {
+            const Vec current{state.trafficX.value,state.trafficY.value,state.trafficZ.value};
+            const bool reversing=dot(current,carRight)*dot(influence,carRight)<0;
+            const float distanceBlend=unitRange((nearest2-9.f)/27.f);
+            const float duration=.18f+.06f*distanceBlend+(reversing ? .09f : 0.f);
+            state.trafficX.advance(influence.x,duration,dt);
+            state.trafficY.advance(influence.y,duration,dt);
+            state.trafficZ.advance(influence.z,duration,dt);
+        }
+    }
+    if(liftEye)placement.eye.z+=state.trafficLift;
+    const Vec bias{state.trafficX.value,state.trafficY.value,state.trafficZ.value};
+    placement.up=placement.up+bias*(.48f*drive/std::max(1.f,length(bias)));
 }
 bool traceGeometry(Vec from, Vec to, ColPoint& hit) {
     uintptr_t entity{};
@@ -307,6 +369,8 @@ float applyCamera(float nativeFov) {
     const float halfW=rwCam ? std::clamp(read<float>(rwCam+0x68),.1f,3.f) : 1.f;
     const float halfH=rwCam ? std::clamp(read<float>(rwCam+0x6c),.1f,3.f) : .75f;
     Pose pose;
+    if(usesRoadBrakes(state.type))
+        trafficMotion(desired,car,mat,dt,frame,zoom!=0);
     if(zoom) {
         const ChaseBody body{state.shape.centre,read<Vec>(mat),state.shape.forward,state.shape.up,
                              state.boxMin,state.boxMax,state.hasBox};

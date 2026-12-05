@@ -1,8 +1,111 @@
 #include "../source/motion.hpp"
+#include "../source/wanted.hpp"
+#include "../source/body_motion.hpp"
+#include "../source/gear.hpp"
 #include <cassert>
 using namespace whoosh;
 using namespace whoosh::visuals;
 int main(){
+    GearSample first{1,1,3},early{2,1,3},shifted{2,2,3};
+    assert(gearChange(first,early,0,true)==0);
+    assert(gearChange(early,early,0,true)==0);
+    assert(gearChange(early,shifted,2,true)==2);
+    assert(gearChange(shifted,shifted,0,true)==0);
+    assert(gearChange(shifted,first,0,true)==-1);
+    assert(gearChange(early,shifted,0,false)==2);
+    for(int fps:{25,60,144}) {
+        BodyMotion motion;
+        float low=1,high=-1;
+        for(int frame=0;frame<4*fps;++frame) {
+            const float dt=1.f/fps;
+            const auto v=motion.step({},{1,0,0},{0,1,0},dt,0,1,{1,1},frame*dt,0,true,1,1,-1);
+            low=std::min(low,v.x);high=std::max(high,v.x);
+        }
+        assert(low<-.02f && high>.02f);
+        for(int frame=0;frame<fps;++frame)
+            motion.step({},{1,0,0},{0,1,0},1.f/fps,0,0,{},0,0);
+        assert(motion.burnoutRoll==0 && !motion.burnoutSide);
+    }
+    for(int fps:{25,60,144}) {
+        BodyMotion motion;
+        BodyRoadNoise noise;
+        float dt=1.f/fps,v=12;
+        motion.previousVelocity={0,v,0};
+        for(int sign:{1,-1}) {
+            for(int i=0;i<fps;++i) {
+                v+=sign*2.94f*dt;
+                motion.step({0,v,0},{1,0,0},{0,1,0},dt,0,0,{},i*dt,0);
+            }
+            assert(sign*motion.pitch>.17f && sign*motion.pitch<.20f);
+        }
+        auto wheelPose=[&](unsigned mask,bool rough,float speed){
+            return noise.step(mask,rough,speed,dt,0,1.3f,.85f);
+        };
+        assert(length(wheelPose(15,false,v))==0);
+        assert(length(wheelPose(0,true,v))==0);
+        assert(length(wheelPose(15,true,0))==0);
+        float peak=0;
+        for(int i=0;i<fps;++i)peak=std::max(peak,length(wheelPose(15,true,20)));
+        assert(peak>.005f && peak<.025f);
+    }
+    assert(RearWheelHop::strength(20,20,.5f)==0);
+    assert(RearWheelHop::strength(10,12,1)==0);
+    assert(RearWheelHop::strength(0,4,.5f)==.625f);
+    RearWheelHop uneven;
+    uneven.sample(true,true,0);
+    uneven.sample(false,true,1);
+    assert(uneven.height==1 && uneven.angles==0);
+    constexpr float crest=1.f/96.f;
+    assert(uneven.tireSlope(0,crest,1)==0 && uneven.tireSlope(1,crest,0)==0);
+    assert(std::abs(uneven.tireSlope(1,crest,1)-.005236f)<.00001f);
+    assert(std::abs(uneven.tireSlope(1,crest,2)-.010472f)<.00001f);
+    uneven={};
+    uneven.sample(false,false,1);
+    assert(uneven.height==1 && uneven.angles==1);
+    BodyMotion spinning;
+    auto hop=spinning.step({},{1,0,0},{0,1,0},.016f,0,1,{1,1},.016f,0,true,.75f);
+    assert(hop.z>0 && spinning.torqueRoll>0);
+    for(int i=0;i<20;++i)spinning.step({},{1,0,0},{0,1,0},.016f,0,1,{1,1},.032f+i*.016f,0,true,.75f);
+    assert(spinning.torqueRoll==0);
+    assert(spinning.step({},{1,0,0},{0,1,0},.016f,0,0,{},.4f,0).z==0);
+    WantedTransition heat;
+    assert(heat.step(1,2,900,100).palette==0);
+    auto flash=heat.step(1,3,1000,200);
+    assert(flash.pulse>1.8f && flash.palette>.98f);
+    assert(heat.step(1,3,1050,800).pulse==0);
+    assert(heat.step(1,3,3500,3300).palette>0);
+    assert(heat.step(1,3,6000,5300).palette==0);
+    assert(heat.step(1,4,6010,5400).pulse>0);
+    assert(heat.step(1,0,6020,5410).palette==0);
+    assert(heat.step(1,5,1000,5411).palette==0);
+    assert(heat.step(2,6,1010,5412).palette==0);
+    BodyMotion light,truck;
+    const float h=BodyMotion::heavy(11000,{2.6f,8,3});
+    assert(h==1 && BodyMotion::heavy(1238,{1.66f,4.39f,.86f})==0);
+    for(int i=0;i<120;++i) {
+        const Vec velocity{.1f*i,15.f+.1f*i,0};
+        light.step(velocity,{1,0,0},{0,1,0},1.f/60,0,0,{},i/60.f,0);
+        truck.step(velocity,{1,0,0},{0,1,0},1.f/60,h,0,{},i/60.f,0);
+    }
+    assert(light.roll<truck.roll && truck.roll<0 && light.pitch>truck.pitch && truck.pitch==0);
+    for(unsigned fps:{30u,60u,144u}) {
+        BodyMotion loaded,steady;
+        const float dt=1.f/fps;
+        float peak=0,lastPitch=0;
+        for(unsigned i=0;i<2*fps;++i) {
+            Vec v{0,20+4.f*i*dt,0};
+            const auto pose=loaded.step(v,{1,0,0},{0,1,0},dt,0,0,{},i*dt,i==fps ? 2 : 0);
+            const auto baseline=steady.step(v,{1,0,0},{0,1,0},dt,0,0,{},i*dt,0);
+            peak=std::max(peak,baseline.y-pose.y);
+        }
+        assert(peak>.02f && peak<.04f);
+        for(unsigned i=0;i<fps;++i) {
+            Vec v{0,28+(i%2 ? .15f : 0.f),0};
+            const auto pose=steady.step(v,{1,0,0},{0,1,0},dt,0,0,{},i*dt,0);
+            if(i)assert(std::abs(pose.y-lastPitch)<.12f*dt);
+            lastPitch=pose.y;
+        }
+    }
     for(unsigned i=0;i<8;++i) {
         auto center=nitrousRadialTap({.5f,.5f},.18f,i);
         assert(center.x==.5f && center.y==.5f);

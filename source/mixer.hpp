@@ -15,7 +15,7 @@ public:
     void accept(Event event);
     bool active() const;
     void nitrous(float power);
-    void clear() { nitroPower=loopGain=0; loopPosition=0; shots={}; voices={}; windSpeed=targetSpeed=0; phase={}; }
+    void clear() { nitroPower=loopGain=loopStep=0; loopPosition=0; shots={}; voices={}; windSpeed=targetSpeed=0; phase={}; }
     void wind(float ratio,float volume) { targetSpeed=unitRange(ratio); windGain=unitRange(volume); }
     void render(std::array<int16_t,blockFrames*2>& pcm,float gain);
 private:
@@ -29,7 +29,7 @@ private:
     std::array<const Sample*,4> nitroSamples{};
     struct NitroShot { unsigned sample{}; double position{}; float gain{}; bool fading{}; };
     std::array<NitroShot,4> shots{};
-    float nitroPower{},loopGain{};
+    float nitroPower{},loopGain{},loopStep{};
     double loopPosition{};
     float nitroFrame(unsigned sample,double& position,bool repeat) const;
     Bank bank;

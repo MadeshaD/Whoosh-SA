@@ -40,24 +40,26 @@ Road wheelSurface(unsigned surface, unsigned roughness);
 struct Input {
     Profile profile{};
     unsigned zoom{};
+    int gearChange{};
     Vec velocity{}, forward{0,1,0}, viewFront{0,1,0};
     float topSpeed{}, dt{}, roadPulse{}, returnTimeout{3}, returnSpeed{2};
     Road road{};
     bool braking{}, grounded{}, nitro{}, handbrake{}, hittingWorld{}, contact{}, manualLook{};
 };
 struct Response {
-    float nitroFov{}, lag{}, height{}, eye{}, target{}, targetHeight{}, hudScale{1};
+    float shift{}, nitroFov{}, lag{}, height{}, eye{}, target{}, targetHeight{}, hudScale{1};
     Vec tilt{}, shake{}, viewFront{};
     std::array<float,4> vibration{}; // view translation X/Y in m, pitch/yaw in radians
 };
+struct Cubic {
+    float value{}, slope{}, next{};
+    float advance(float goal, float duration, float dt);
+};
 class Controller {
-    struct Cubic {
-        float value{}, slope{}, next{};
-        float advance(float goal, float duration, float dt);
-    };
     Cubic nitroFov, eye, target, targetHeight, tiltX, tiltY, headingX, headingY, headingZ;
     Profile lastProfile{};
     unsigned lastZoom{};
+    float shiftTime=2.f,shiftScale{},shiftCarry{},lastShiftOffset{};
     bool started{}, freeOrbit{};
     float orbitYaw{}, orbitPitch{}, pitchAtGrab{}, holdTime{};
     Vec lastNativeFront{}, lastViewFront{}, previousHeading{};
