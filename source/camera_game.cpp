@@ -42,6 +42,7 @@ float fovFactor=1, returnTimeout=3, returnSpeed=2;
 bool enableHudShake=true;
 VehicleOptions vehicles;
 RoofOptions roofOptions;
+float trafficRollGain=1;
 struct ExitBlend {
     Pose last{};
     float fov{},elapsed{};
@@ -168,7 +169,7 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
 void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,float dt,unsigned frame,bool liftEye) {
     const Vec eye=placement.eye;
     const Vec carRight=read<Vec>(matrix),forward=state.shape.forward;
-    const Vec velocity=read<Vec>(playerCar+0x44)*50.f;
+    const Vec velocity=trafficRollGain>0 ? read<Vec>(playerCar+0x44)*50.f : Vec{};
     const float speed=length(velocity);
     const float drive=unitRange((speed-.5f)/12.f);
     if(state.trafficFrame!=frame) {
@@ -207,7 +208,7 @@ void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,flo
                 influence=influence+trafficInfluence(otherCentre-centre-relative*(dt*fraction),
                                                      heading,speed,otherVelocity,nearest2)*.5f;
         }
-        state.trafficLift+=(lift-state.trafficLift)*(1-std::exp(-41.59f*dt));
+        if(lift!=state.trafficLift)state.trafficLift+=(lift-state.trafficLift)*(1-std::exp(-41.59f*dt));
         if(drive==0) {
             state.trafficX={};state.trafficY={};state.trafficZ={};
         } else {
@@ -221,8 +222,9 @@ void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,flo
         }
     }
     if(liftEye)placement.eye.z+=state.trafficLift;
+    if(drive==0)return;
     const Vec bias{state.trafficX.value,state.trafficY.value,state.trafficZ.value};
-    placement.up=placement.up+bias*(.48f*drive/std::max(1.f,length(bias)));
+    placement.up=placement.up+bias*(.48f*drive*trafficRollGain/std::max(1.f,length(bias)));
 }
 bool traceGeometry(Vec from, Vec to, ColPoint& hit) {
     uintptr_t entity{};
@@ -507,7 +509,8 @@ template<class Fn> bool replaceBranch(uintptr_t addr,uint8_t opcode,Fn& previous
 }
 }
 
-void select(Profile p,float factor,VehicleOptions options,float timeout,float speed,bool hudShake, RoofOptions roof) {
+void select(Profile p,float factor,VehicleOptions options,float timeout,float speed,bool hudShake, RoofOptions roof,float rollGain) {
+    trafficRollGain=rollGain;
     roofOptions=roof;
     enableHudShake=hudShake;
     returnTimeout=timeout; returnSpeed=speed;

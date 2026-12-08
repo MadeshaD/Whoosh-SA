@@ -65,11 +65,13 @@ bool copyScene(uintptr_t camera,uintptr_t source,uintptr_t buffer) {
 void wantedFlash() {
     static uintptr_t capture{};
     static int width{},height{};
+    static DWORD lastAttempt{};
     if(!settings.wantedFlash && !capture)return;
     const auto player=settings.wantedFlash && gameplay() ? call<uintptr_t>(0x56e210,-1) : 0;
     auto police=player ? call<uintptr_t>(0x56e230,-1) : 0;
+    const DWORD now=GetTickCount();
     const auto look=wanted.step(player,police ? read<int>(police+0x2c) : -1,
-                                read<DWORD>(0xb7cb84),GetTickCount());
+                                read<DWORD>(0xb7cb84),now);
     if(!wanted.running) {
         if(capture){call<int>(0x7fb020,capture);capture=0;}
         width=height=0;
@@ -81,7 +83,8 @@ void wantedFlash() {
     const int w=read<int>(source+12),h=read<int>(source+16);
     if(w<=0 || h<=0)return;
     // Keep the GTA front buffer available to trails and other post effects.
-    if(width!=w || height!=h) {
+    if(width!=w || height!=h || (!capture && now-lastAttempt>=250)) {
+        lastAttempt=now;
         if(capture)call<int>(0x7fb020,capture);
         capture=call<uintptr_t>(0x7fb230,w,h,32,0x0505);
         width=w;height=h;
@@ -391,7 +394,7 @@ void drawLamps(uintptr_t m) {
         if(intensity<.01f)continue;
         const float scale=lampHalfSizeMetres;
         auto flare=[&](Vec c,float weight) {
-            const unsigned alpha=unsigned(240.f*intensity*weight);
+            const unsigned alpha=unsigned(240.f*intensity*weight*settings.lampOpacity);
             const unsigned red=unsigned(std::min(255.f,256.f*intensity));
             const unsigned gb=unsigned(50.f*intensity);
             uint32_t color=(alpha<<24)|(red<<16)|(gb<<8)|gb;

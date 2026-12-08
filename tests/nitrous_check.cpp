@@ -21,8 +21,9 @@ int main(int argc,char** argv) {
     Mixer envelope(std::move(fixture),1);
     std::array<int16_t,blockFrames*2> block{};
     envelope.nitrous(.5f);
-    envelope.render(block,1);
-    assert(block.back()==0);
+    for(int i=0;i<4;++i)envelope.render(block,1);
+    assert(block.back()>0);
+    envelope.clear();
     envelope.nitrous(1);
     int middle=0;
     for(int i=1;i<=58;++i) {
@@ -33,7 +34,11 @@ int main(int argc,char** argv) {
     assert(std::abs(2*middle-block.back())<100);
     envelope.nitrous(.5f);
     for(int i=0;i<60;++i)envelope.render(block,1);
-    assert(block.back()==0);
+    assert(block.back()>0 && block.back()<middle);
+    const int quiet=block.back();
+    envelope.nitrous(0);
+    envelope.render(block,1);
+    assert(block.back()>0 && block.back()<quiet);
     auto layerPower=[&](unsigned sample,bool onRelease){
         Bank solo=bank;
         for(auto& s:solo[2])if(s.number!=int(sample))std::fill(s.data.begin(),s.data.end(),0);
@@ -64,7 +69,7 @@ int main(int argc,char** argv) {
     };
     double boost=drive(1,375);
     double coast=drive(.5f,200);
-    assert(boost>100 && coast==0);
+    assert(boost>100 && coast>0);
     assert(drive(1,125)>coast*9);
     drive(0,150);
     assert(!mixer.active());

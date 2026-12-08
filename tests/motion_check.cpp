@@ -76,7 +76,8 @@ int main(){
     assert(heat.step(1,3,3500,3300).palette>0);
     assert(heat.step(1,3,6000,5300).palette==0);
     assert(heat.step(1,4,6010,5400).pulse>0);
-    assert(heat.step(1,0,6020,5410).palette==0);
+    assert(heat.step(1,0,6020,5410).palette>0);
+    assert(heat.step(1,0,16010,15400).radial==0 && !heat.running);
     assert(heat.step(1,5,1000,5411).palette==0);
     assert(heat.step(2,6,1010,5412).palette==0);
     BodyMotion light,truck;

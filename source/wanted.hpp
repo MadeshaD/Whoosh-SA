@@ -20,7 +20,7 @@ struct WantedTransition {
             startGame=game;startReal=real;
         }
         previous=stars;
-        if(!stars || game-startGame>=10000)running=false;
+        if(game-startGame>=10000)running=false;
         if(!running)return {};
         auto curve=[](float t,float a,float b,float c){
             t=unitRange(t);

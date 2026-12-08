@@ -155,7 +155,8 @@ void reload() {
         {option(L"CameraRoof",L"CameraRoofAnchor",0,0,1,L"Camera")!=0,
          option(L"CameraRoof",L"CameraRoofHeight",0,-5,10,L"Camera"),
          option(L"CameraRoof",L"CameraRoofDistance",0,-5,20,L"Camera"),
-         option(L"CameraRoof",L"CameraRoofPitch",0,-45,45,L"Camera")});
+         option(L"CameraRoof",L"CameraRoofPitch",0,-45,45,L"Camera")},
+        option(L"Camera",L"TrafficRollStrengthPercent",100,0,200)/100.f);
     useNitrousAudio=option(L"Nitrous",L"NitrousAudio",1,0,1)!=0;
     Settings cfg;
     cfg.minimumKmh=option(L"Whoosh",L"MinSpeedKmh",cfg.minimumKmh,5,300);
@@ -181,7 +182,8 @@ void reload() {
     fx.strength=option(L"MotionBlur",L"MotionBlurStrength",55,0,150)/100.f;
     fx.wind=option(L"WindTrails",L"WindTrails",1,0,1,L"Trails")!=0;
     fx.windStart=option(L"WindTrails",L"WindTrailSpeedKmh",120,18,450,L"Trails")/3.6f;
-    fx.lights=option(L"Lighting",L"NitroLightTrails",1,0,1,L"Trails")!=0;
+    fx.lampOpacity=option(L"Lighting",L"NitroLightTrailsOpacityPercent",100,0,100)/100.f;
+    fx.lights=fx.lampOpacity>0 && option(L"Lighting",L"NitroLightTrails",1,0,1,L"Trails")!=0;
     fx.windOpacity=option(L"WindTrails",L"WindTrailOpacityPercent",100,0,200,L"Trails")/100.f;
     visuals::configure(fx);
     float volume=option(L"WindAudio",L"WindVolumePercent",25,0,100)/100.f;
@@ -191,7 +193,7 @@ void reload() {
         static bool started=false;
         if(FILE* file=_wfopen((directory+L"\\Whoosh.SA.log").c_str(),started?L"ab":L"wb")) {
             started=true;
-            std::fprintf(file,"Whoosh.SA 0.62 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
+            std::fprintf(file,"Whoosh.SA 0.64 settings: Enabled=%d ReloadKey=%d CameraProfile=%d HUDShake=%d MotionBlur=%d Strength=%.0f WindTrails=%d Opacity=%.0f NitroLights=%d StreakFlares=%d WindAudio=%d Volume=%.0f PassDistance=%.1f RoofHeight=%.1f\n",
                 enabled,reloadKey,profile,hudShake,fx.blur,fx.strength*100,fx.wind,fx.windOpacity*100,fx.lights,fx.flares,windEnabled,settingGain*100,cfg.passMetres,cfg.roofMetres);
             std::fclose(file);
         }
@@ -266,9 +268,18 @@ void service() {
         audio::play(events.list[i]);
     }
 }
+void updateFrame() {
+    try { service(); } catch(...) {enabled=false;camera::select(camera::Profile::Native,1.f);stopDriving();}
+}
 void __cdecl frame(void* world) {
     nextWorldLights(world);
-    try { service(); } catch(...) {enabled=false;camera::select(camera::Profile::Native,1.f);stopDriving();}
+    updateFrame();
+}
+using GameService=void(__thiscall*)(void*);
+GameService previousService{};
+void __fastcall audioFrame(void* engine,void*) {
+    previousService(engine);
+    updateFrame();
 }
 bool equals(uintptr_t p,const char* bytes,size_t n) {
     MEMORY_BASIC_INFORMATION info{};
@@ -306,9 +317,14 @@ void install(HMODULE self) {
     if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage<=0x81c000)return;
     // This call follows the audio update on every idle tick, including menus.
     // Validate its own argument and continuation independently of camera hooks.
-    constexpr uintptr_t site=0x53e997;
+    uintptr_t site=0x53e997;
     if(!equals(site-7,"\x8b\x15\x38\x70\xc1\x00\x52\xe8",8) ||
-       !equals(site+5,"\x8b\x44\x24\x14\x83\xc4\x04",7)) return;
+       !equals(site+5,"\x8b\x44\x24\x14\x83\xc4\x04",7) || !executableTarget(site+5+read<int32_t>(site+1))) {
+        // Use the 0.44 audio-service call only if the world-light call is unavailable.
+        site=0x53e98b;
+        if(!equals(site-5,"\xb9\x90\xbc\xb6\x00\xe8",6) ||
+           !equals(0x52c90b,"\x85\xc0\x74\x52\x55\x6a\xff",7))return;
+    }
     const auto target=site+5+read<int32_t>(site+1);
     if(!executableTarget(target)) return;
     DWORD old;
@@ -323,8 +339,15 @@ void install(HMODULE self) {
         observingEngine=audioCall(0x4fc633,0x4f5e50,reinterpret_cast<uintptr_t>(engineGearDecision));
         visuals::install();
         camera::installGame();
-        nextWorldLights=reinterpret_cast<WorldLights>(target);
-        uint32_t displacement=reinterpret_cast<uintptr_t>(&frame)-(site+5);
+        uintptr_t handler;
+        if(site==0x53e997) {
+            nextWorldLights=reinterpret_cast<WorldLights>(target);
+            handler=reinterpret_cast<uintptr_t>(&frame);
+        } else {
+            previousService=reinterpret_cast<GameService>(target);
+            handler=reinterpret_cast<uintptr_t>(&audioFrame);
+        }
+        uint32_t displacement=handler-(site+5);
         std::memcpy(reinterpret_cast<void*>(site+1),&displacement,4);
         FlushInstructionCache(GetCurrentProcess(),reinterpret_cast<void*>(site),5);
     }

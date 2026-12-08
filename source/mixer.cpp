@@ -58,7 +58,7 @@ Mixer::Mixer(Bank samples,unsigned randomSeed):bank(std::move(samples)),seed(ran
     }
 }
 bool Mixer::active() const {
-    if(nitroPower>.5f || loopGain>0)return true;
+    if(nitroPower>0 || loopGain>0)return true;
     for(const auto& shot:shots)if(shot.sample)return true;
     for(auto& v:voices)if(v.sample)return true;
     return windGain>0 && !bank[1].empty() && (targetSpeed>0 || windSpeed>.0001f);
@@ -158,12 +158,14 @@ void Mixer::mixWind(std::array<float,blockFrames*2>& out) {
 }
 void Mixer::nitrous(float power) {
     if(!nitroSamples[1] || !nitroSamples[2] || !nitroSamples[3])return;
+    if(power==nitroPower)return;
     bool wasBoosting=nitroPower>.5f;
     bool boosting=power>.5f;
     nitroPower=power;
+    // GTA keeps its active exhaust at reduced power on throttle lift.
+    loopTarget=power>0 ? (.062f+.295f*unitRange(2*power-1))/.357f : 0;
+    loopStep=std::abs(loopTarget-loopGain)/(.45f*outputRate);
     if(wasBoosting==boosting)return;
-    // The bank drives sample 0 through a 450 ms AEMS Ramp (state 0x1f8).
-    loopStep=((boosting?1.f:0.f)-loopGain)/(.45f*outputRate);
     // Keep previously audible voices alive during a reversal of the throttle.
     for(auto& shot:shots)if(shot.sample)shot.fading=true;
     auto slot=std::min_element(shots.begin(),shots.end(),[](const auto& a,const auto& b){
@@ -171,8 +173,7 @@ void Mixer::nitrous(float power) {
     });
     *slot={boosting?attack:release,0,1,false};
 }
-float Mixer::nitroFrame(unsigned index,double& pos,bool repeat) const {
-    const auto& s=*nitroSamples[index];
+float Mixer::nitroFrame(const Sample& s,double& pos,bool repeat) {
     size_t frames=s.data.size()/s.channels;
     size_t j=size_t(pos);
     size_t next=j+1<frames ? j+1 : (repeat?0:j);
@@ -184,25 +185,31 @@ float Mixer::nitroFrame(unsigned index,double& pos,bool repeat) const {
 }
 void Mixer::mixNitrous(std::array<float,blockFrames*2>& output) {
     if(!nitroSamples[sustain])return;
-    if(nitroPower<=.5f && loopGain==0 &&
+    if(nitroPower==0 && loopGain==0 &&
        std::none_of(shots.begin(),shots.end(),[](const auto& shot){return shot.sample!=0;}))return;
+    std::array<float,blockFrames> mono{};
+    const auto& loop=*nitroSamples[sustain];
     for(unsigned i=0;i<blockFrames;++i) {
-        loopGain=unitRange(loopGain+loopStep);
-        float value=0;
-        if(loopGain>=.0051f)value=.357f*loopGain*nitroFrame(sustain,loopPosition,true);
+        loopGain+=std::clamp(loopTarget-loopGain,-loopStep,loopStep);
+        if(loopGain>=.0051f)mono[i]=.357f*loopGain*nitroFrame(loop,loopPosition,true);
         else loopPosition=0;
-        for(auto& shot:shots) {
-            if(!shot.sample)continue;
-            auto& s=*nitroSamples[shot.sample];
-            double remaining=s.data.size()/s.channels-shot.position;
-            float edge=float(std::min({1.,shot.position/(s.rate*.006),remaining/(s.rate*.012)}));
-            float weight=shot.sample==attack ? 14000.f/32767 : 11000.f/32767;
-            value+=nitroFrame(shot.sample,shot.position,false)*weight*edge*shot.gain*.4f;
+    }
+    for(auto& shot:shots) {
+        if(!shot.sample)continue;
+        const auto& sample=*nitroSamples[shot.sample];
+        const size_t frames=sample.data.size()/sample.channels;
+        const float weight=shot.sample==attack ? 14000.f/32767 : 11000.f/32767;
+        for(auto& value:mono) {
+            double remaining=frames-shot.position;
+            float edge=float(std::min({1.,shot.position/(sample.rate*.006),remaining/(sample.rate*.012)}));
+            value+=nitroFrame(sample,shot.position,false)*weight*edge*shot.gain*.4f;
             if(shot.fading)shot.gain-=1.f/(.15f*outputRate);
-            if(shot.gain<=0 || shot.position>=s.data.size()/s.channels)shot={};
+            if(shot.gain<=0 || shot.position>=frames){shot={};break;}
         }
-        output[2*i]+=value;
-        output[2*i+1]+=value;
+    }
+    for(unsigned i=0;i<blockFrames;++i) {
+        output[2*i]+=mono[i];
+        output[2*i+1]+=mono[i];
     }
 }
 void Mixer::render(std::array<int16_t,blockFrames*2>& pcm,float gain) {
