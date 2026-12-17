@@ -2,22 +2,26 @@
 
 namespace whoosh {
 void Detector::reset() {
-    if(running) *this=Detector(cfg);
+    if(!running)return;
+    sides={};recent={};next=0;
+    running=covered=false;
+    openGap=0;
 }
 
 Events Detector::update(World& world,const Frame& frame) {
     Events result{};
     Vec horizontal{frame.velocity.x,frame.velocity.y,0};
     float speed=length(horizontal),kmh=length(frame.velocity)*3.6f;
-    if(!frame.vehicle || !std::isfinite(kmh) || speed<3.f || kmh<=cfg.minimumKmh) {
+    if(!frame.vehicle || !std::isfinite(kmh) || !std::isfinite(dot(frame.position,frame.position)) ||
+       speed<3.f || kmh<=cfg.minimumKmh) {
         reset(); return result;
     }
     Vec along=horizontal*(1.f/speed),right{along.y,-along.x,0};
     Vec ear{frame.cameraRight.x,frame.cameraRight.y,0};
     float earLength=length(ear);
-    ear=earLength>.1f?ear*(1.f/earLength):right;
+    ear=earLength>.1f && std::isfinite(earLength) ? ear*(1.f/earLength) : right;
     const uint32_t elapsed=frame.timeMs-lastTime;
-    float moved=length(frame.position-lastPosition);
+    float moved=running ? length(frame.position-lastPosition) : 0;
     if(running && (vehicle!=frame.vehicle || elapsed>300 || moved>speed*elapsed*.001f+7.f ||
                    dot(along,lastDirection)<.25f)) reset();
     if(running && (elapsed<14 || (elapsed<40 && moved<.65f))) return result;
@@ -52,6 +56,7 @@ Events Detector::update(World& world,const Frame& frame) {
     Vec first=probe-grade*std::min(moved,7.f);
     int steps=std::max(1,int(std::ceil(std::min(moved,7.f)/1.35f)));
     auto emitPortal=[&](Family family,float seconds) {
+        if(result.count==int(result.list.size()))return;
         Event e{Kind::Tunnel,speedGain*(family==Family::Exit?1.05f:1.65f),0,0,{0,0,seconds,0}};
         e.family=family;e.intensity=speedGain;
         result.list[result.count++]=e;
@@ -89,15 +94,18 @@ Events Detector::update(World& world,const Frame& frame) {
             covered=false;openGap=0;if(!prime)emitPortal(Family::Exit,std::max(0.f,(lead-4.f)/speed));
         }
     }
-    struct Choice { Event e{}; Vec from{},target{},centre{}; bool compact{}; };
-    std::array<Choice,258> candidates{};
     int count=0;
+    const float passGain=std::sqrt(speedGain);
     auto propose=[&](Kind kind,float gap,Vec offset,uintptr_t id,float scale) -> Choice* {
         float near=unitRange(1.f-gap/cfg.passMetres);
-        float gain=std::sqrt(speedGain)*near*(.35f+.65f*near)*scale;
+        float gain=passGain*near*(.35f+.65f*near)*scale;
         if(gain<.006f || count==int(candidates.size()))return nullptr;
         float pan=std::clamp(dot(ear,offset)/std::max(.05f,length(offset)),-.95f,.95f);
-        Choice& c=candidates[count++];c.e={kind,gain,pan,id};c.e.intensity=speedGain;return &c;
+        Choice& c=candidates[count++];
+        c.compact=false;
+        c.e={kind,gain,pan,id};
+        c.e.intensity=speedGain;
+        return &c;
     };
     for(int s=0;s<2;s++) {
         Vec edge=right*(s?1.f:-1.f); Hit h; Side& state=sides[s];
@@ -121,8 +129,6 @@ Events Detector::update(World& world,const Frame& frame) {
     // Candidate centres cover the swept interval even when a thin post falls
     // between frames. No game pointers survive as dereferenceable references.
     if(prime) return result;
-    constexpr int capacity=256;
-    std::array<Body,capacity> bodies;
     Vec centre=frame.position+along*(lead*.5f);
     int n=world.nearby(centre,lead+cfg.passMetres+7.f,along,bodies.data(),capacity);
     for(int i=0;i<std::min(n,capacity);++i) {
@@ -130,8 +136,9 @@ Events Detector::update(World& world,const Frame& frame) {
         float verticalReach=b.sign?cfg.roofMetres:(b.family==Family::Post?2.2f:.65f);
         if(frame.position.z+verticalReach<b.lowZ || frame.position.z-.6f>b.highZ)continue;
         Vec relative=horizontal-Vec{b.velocity.x,b.velocity.y,0};
-        float rate=length(relative);
-        if(rate<6.f)continue;
+        const float rate2=dot(relative,relative);
+        if(rate2<36.f || !std::isfinite(rate2) || !std::isfinite(dot(delta,delta)))continue;
+        float rate=std::sqrt(rate2);
         Vec path=relative*(1.f/rate),perp{path.y,-path.x,0};
         float ahead=dot(delta,path),lateral=dot(delta,perp);
         // The larger footprint of traffic and the player's body must not
@@ -142,7 +149,7 @@ Events Detector::update(World& world,const Frame& frame) {
         if(gap>=cfg.passMetres || ahead>reach || ahead< -std::max(1.f,rate*elapsed*.001f))continue;
         bool repeated=false;
         for(const auto& seen:recent) {
-            if(seen.id==b.id && frame.timeMs-seen.when<1600 && length(b.centre-seen.at)<32.f) {
+            if(seen.id==b.id && frame.timeMs-seen.when<1600 && dot(b.centre-seen.at,b.centre-seen.at)<1024.f) {
                 repeated=true; break;
             }
         }
@@ -160,7 +167,7 @@ Events Detector::update(World& world,const Frame& frame) {
             c->centre=b.centre;c->compact=true;
         }
     }
-    std::sort(candidates.begin(),candidates.begin()+count,[](const Choice& a,const Choice& b) {
+    if(count>1)std::sort(candidates.begin(),candidates.begin()+count,[](const Choice& a,const Choice& b) {
         return a.e.motion.secondsToPass<b.e.motion.secondsToPass;
     });
     for(int i=0;i<count && result.count<int(result.list.size());i++) {
@@ -171,7 +178,7 @@ Events Detector::update(World& world,const Frame& frame) {
         if(c.compact) {
             Hit block;
             if(world.trace(c.from,c.target,block) && block.id!=c.e.id &&
-               !block.compact && length(block.point-c.target)>.4f) {
+               !block.compact && dot(block.point-c.target,block.point-c.target)>.16f) {
                 Vec upper=c.from+Vec{0,0,1.f};
                 if(c.e.family!=Family::Post || (world.trace(upper,c.target,block) && block.id!=c.e.id && !block.compact))continue;
             }

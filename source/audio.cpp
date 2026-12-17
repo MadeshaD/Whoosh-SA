@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 
 namespace whoosh::audio {
@@ -31,10 +32,10 @@ Bank loadBank(const std::wstring& root) {
         do {
             if(!(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) files.emplace_back(data.cFileName);
         }while(FindNextFileW(find,&data));
-        FindClose(find); std::sort(files.begin(),files.end());
-        // Decode the preferred file first. If it is damaged, try the older alias.
-        if(i==1)std::stable_sort(files.begin(),files.end(),[](const auto& a,const auto& b) {
-            return a.size()<b.size();
+        FindClose(find);
+        // Prefer unpadded wind names, trying their aliases on decode failure.
+        std::sort(files.begin(),files.end(),[i](const auto& a,const auto& b) {
+            return i==1 && a.size()!=b.size() ? a.size()<b.size() : a<b;
         });
         std::array<bool,6> loaded{};
         for(auto& name:files) {
@@ -44,13 +45,13 @@ Bank loadBank(const std::wstring& root) {
                 bool canonical;
                 number=windNumber(name,canonical);
                 if(!number || number==4 || loaded[number])continue;
-                s.number=number;
             } else {
-                int parsed=0;
-                if(std::swscanf(name.c_str(),L"Whoosh %d%n",&number,&parsed)!=1 ||
-                   _wcsicmp(name.c_str()+parsed,L".wav") || number<1 || number>23)continue;
-                s.number=number;
+                if(name.size()<12 || _wcsnicmp(name.c_str(),L"Whoosh ",7) || name[7]<L'0' || name[7]>L'9')continue;
+                wchar_t* end{};
+                number=std::wcstol(name.c_str()+7,&end,10);
+                if(number<1 || number>23 || _wcsicmp(end,L".wav"))continue;
             }
+            s.number=number;
             File file(_wfopen((dir+name).c_str(),L"rb"),std::fclose);
             if(readPcm16(file.get(),s)) {
                 if(i==1)loaded[number]=true;
@@ -74,13 +75,14 @@ constexpr unsigned queueSize=128;
 std::array<Command,queueSize> queue{};
 std::atomic<unsigned> writer{},reader{},epoch{};
 std::atomic<float> master{};
-HANDLE wake{};
+HANDLE wake{},worker{};
 std::wstring path;
 // Single consumer shared by the primary device and the compatibility path.
 void drain(Mixer& mixer,unsigned current) {
     mixer.nitrous(nitroRequested.load());
     mixer.wind(speedRatio.load(std::memory_order_relaxed),windGain.load(std::memory_order_relaxed));
     auto r=reader.load(std::memory_order_relaxed),end=writer.load(std::memory_order_acquire);
+    if(r==end)return;
     DWORD now=GetTickCount();
     while(r!=end) {
         auto cmd=queue[r++%queueSize];
@@ -232,7 +234,10 @@ void Output::loop() {
 }
 DWORD WINAPI run(void*) {
     try { Output output(path);output.loop(); }
-    catch(...) { /* Sound files and device availability must not abort the game. */ }
+    catch(...) { /* Leave the game running. F9 can start a fresh worker. */ }
+    deviceOpen=false;
+    nitroLoaded=false;
+    backend="stopped";
     return 0;
 }
 }
@@ -242,28 +247,43 @@ void report(FILE* file) {
 }
 void speed(float v) {
     const float ratio=std::isfinite(v) && v>=2 ? unitRange(v/40.f) : 0;
-    if(speedRatio.exchange(ratio,std::memory_order_relaxed)==0 && ratio>0 &&
-       windGain.load(std::memory_order_relaxed)>0 && wake)SetEvent(wake);
+    const float previous=speedRatio.load(std::memory_order_relaxed);
+    if(previous==ratio)return;
+    speedRatio.store(ratio,std::memory_order_relaxed);
+    if(previous==0 && ratio>0 && windGain.load(std::memory_order_relaxed)>0 && wake)SetEvent(wake);
 }
 void windVolume(float gain) { if(windGain.exchange(gain,std::memory_order_relaxed)!=gain && wake)SetEvent(wake); }
 void start(const std::wstring& root) {
-    if(wake)return;
-    path=root; wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    if(!wake)return;
-    HANDLE worker=CreateThread(nullptr,0,run,nullptr,0,nullptr);
-    if(worker)CloseHandle(worker);
-    else {CloseHandle(wake);wake=nullptr;}
+    if(worker) {
+        if(WaitForSingleObject(worker,0)!=WAIT_OBJECT_0)return;
+        CloseHandle(worker);
+        worker=nullptr;
+        reader.store(writer.load());
+    }
+    path=root;
+    if(!wake)wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(wake)worker=CreateThread(nullptr,0,run,nullptr,0,nullptr);
+    if(!worker)backend="worker unavailable";
 }
 void level(float gain) { master.store(unitRange(gain),std::memory_order_relaxed); }
 bool passReady() {return whooshFiles.load(std::memory_order_relaxed)>0 && deviceOpen.load(std::memory_order_relaxed);}
 bool nitrousReady() {return nitroLoaded && deviceOpen;}
-void nitrous(float power) {if(nitroRequested.exchange(power)!=power && wake)SetEvent(wake);}
+void nitrous(float power) {
+    if(nitroRequested.load(std::memory_order_relaxed)==power)return;
+    nitroRequested.store(power);
+    if(wake)SetEvent(wake);
+}
 void silence() { nitrous(false);speed(0);if(wake){++epoch;SetEvent(wake);} }
-void play(Event event) {
-    if(!wake || master.load(std::memory_order_relaxed)<=0)return;
-    unsigned w=writer.load(std::memory_order_relaxed);
-    if(w-reader.load(std::memory_order_acquire)>=queueSize)return;
-    queue[w%queueSize]={event,epoch.load(),GetTickCount()};
-    writer.store(w+1,std::memory_order_release);SetEvent(wake);
+void play(const Events& events) {
+    if(!events.count || !wake || master.load(std::memory_order_relaxed)<=0)return;
+    const unsigned w=writer.load(std::memory_order_relaxed);
+    const unsigned used=w-reader.load(std::memory_order_acquire);
+    if(used>=queueSize)return;
+    const unsigned count=std::min(unsigned(events.count),queueSize-used);
+    const auto current=epoch.load();
+    const auto now=GetTickCount();
+    for(unsigned i=0;i<count;++i)queue[(w+i)%queueSize]={events.list[i],current,now};
+    writer.store(w+count,std::memory_order_release);
+    SetEvent(wake);
 }
 }

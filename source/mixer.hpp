@@ -16,7 +16,11 @@ public:
     bool active() const;
     void nitrous(float power);
     void clear() { nitroPower=loopTarget=loopGain=loopStep=0; loopPosition=0; shots={}; voices={}; windSpeed=targetSpeed=0; phase={}; }
-    void wind(float ratio,float volume) { targetSpeed=unitRange(ratio); windGain=unitRange(volume); }
+    void wind(float ratio,float volume) {
+        windGain=unitRange(volume);
+        targetSpeed=windGain>0 ? unitRange(ratio) : 0;
+        if(!windGain)windSpeed=0;
+    }
     void render(std::array<int16_t,blockFrames*2>& pcm,float gain);
 private:
     struct Voice {

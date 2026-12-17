@@ -131,7 +131,10 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
             }
         };
         probe({});
-        for(Vec corner:footprint) probe(corner);
+        for(Vec corner:footprint) {
+            if(limit<=0.f)break;
+            probe(corner);
+        }
         return limit;
     };
     const float available=clearance(pivot,outward,false);
@@ -141,8 +144,8 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
         const Vec shift=pivot-travel.previousPivot;
         const Vec eyeShift=desired.eye-travel.previousEye;
         float target=available;
-        const float speedStep=std::max(length(shift),length(eyeShift));
-        if(speedStep>.001f && speedStep<4.f) {
+        const float speedStep=std::sqrt(std::max(dot(shift,shift),dot(eyeShift,eyeShift)));
+        if(available>0.f && speedStep>.001f && speedStep<4.f) {
             // Sample the upcoming edge before the current eye reaches it.
             // Prediction only affects distance; it never steers the orbit.
             const float steps=std::min(.14f/dt,2.f/speedStep);
@@ -219,7 +222,10 @@ Pose resolveChase(Placement desired,const ChaseBody& body,ChaseLens lens,
                 fraction=std::min(fraction,std::clamp((dot(hit.point-start,relief)/size-skin)/size,0.f,1.f));
         };
         sweep(eye);
-        for(Vec corner:footprint) sweep(eye+corner);
+        for(Vec corner:footprint) {
+            if(fraction<=0)break;
+            sweep(eye+corner);
+        }
         relief=relief*fraction;
         eye=eye+relief;
     }

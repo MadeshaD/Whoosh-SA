@@ -48,9 +48,13 @@ inline bool nitroActive(uintptr_t car) {
            (read<uint8_t>(car+0x428)&0x10) && !(read<uint8_t>(car+0x42b)&0x40);
 }
 // GTA keeps feeding the exhaust at half power during the active charge on lift-off.
+inline float activeNitroPower(uintptr_t car) {
+    if(!(read<uint8_t>(car+0x428)&0x10) || (read<uint8_t>(car+0x42b)&0x40))return 0;
+    const float gas=read<float>(car+0x49c);
+    return gas>0 ? .5f+.5f*std::min(gas,1.f) : .5f;
+}
 inline float nitroPower(uintptr_t car) {
-    if(!nitroCycle(car) || !(read<uint8_t>(car+0x428)&0x10) || (read<uint8_t>(car+0x42b)&0x40))return 0;
-    return .5f+.5f*unitRange(read<float>(car+0x49c));
+    return nitroCycle(car) ? activeNitroPower(car) : 0.f;
 }
 inline bool gameplay() {
     return !read<uint8_t>(0xBA67A4) && !read<uint8_t>(0xB7CB48) &&

@@ -9,8 +9,8 @@ inline bool overheadPanel(Vec span) {
 }
 inline bool compactBox(Vec span,bool sign) {
     const float narrow=std::min(span.x,span.y),wide=std::max(span.x,span.y);
-    return !(narrow<0 || (!sign && wide>15.f) || narrow>(sign?12.f:8.5f) ||
-             (!sign && span.z<.42f) || span.z>30.f);
+    return std::isfinite(dot(span,span)) && narrow>=0 && (sign || wide<=15.f) &&
+           narrow<=(sign?12.f:8.5f) && span.z>=(sign?0.f:.42f) && span.z<=30.f;
 }
 // A model's local collision box and its world transform. Shared by the game
 // adapter and the scene runner, including for models with an off-centre pivot.

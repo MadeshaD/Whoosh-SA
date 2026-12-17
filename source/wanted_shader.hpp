@@ -7,7 +7,7 @@ namespace whoosh::visuals {
 inline void gradeWanted(uintptr_t raster,int w,int h,int bw,int bh,WantedLook look) {
     auto device=read<IDirect3DDevice9*>(0xC97C28);
     int ext=read<int>(0xB4E9E0);
-    if(!device || ext<52 || ext>4096)return;
+    if(!device || !raster || ext<52 || ext>4096 || w<=0 || h<=0 || bw<w || bh<h)return;
     auto texture=read<IDirect3DBaseTexture9*>(raster+ext);
     if(!texture || texture->GetType()!=D3DRTYPE_TEXTURE)return;
     static constexpr DWORD program[]{
@@ -33,11 +33,21 @@ inline void gradeWanted(uintptr_t raster,int w,int h,int bw,int bh,WantedLook lo
     };
     static carbon::LocalRef<IDirect3DPixelShader9> shader;
     static IDirect3DDevice9* owner{};
+    static DWORD retryAt{};
     if(device!=owner) {
         if(shader.p){shader.p->Release();shader.p=nullptr;}
         owner=device;
+        retryAt=0;
     }
-    if(!shader.p && FAILED(device->CreatePixelShader(program,&shader.p)))return;
+    if(!shader.p) {
+        DWORD now=GetTickCount();
+        if(retryAt && LONG(now-retryAt)<0)return;
+        if(FAILED(device->CreatePixelShader(program,&shader.p))) {
+            retryAt=now+1000;
+            return;
+        }
+        retryAt=0;
+    }
     carbon::LocalRef<IDirect3DStateBlock9> saved;
     if(FAILED(device->CreateStateBlock(D3DSBT_ALL,&saved.p)))return;
     const float gain=std::max(0.f,1.f+.30f*look.pulse);

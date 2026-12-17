@@ -9,8 +9,11 @@ struct Options {
     float strength=.55f, windStart=120.f/3.6f, windOpacity=1, wheelHopGain=2, lampOpacity=1;
 };
 void configure(Options value);
-void setTexturePath(const wchar_t* path);
-void install();
+bool initialize(const wchar_t* path);
+unsigned install(bool hud);
+void newFrame();
+void beforeHud();
+void finishScene();
 void report(FILE* file);
 void driving(bool active);
 }

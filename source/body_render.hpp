@@ -18,7 +18,7 @@ struct VehicleMotion {
 };
 inline bool enabled{};
 inline float hopGain=2.f;
-inline std::array<std::array<VehicleMotion,4>,64> history{};
+extern std::array<std::array<VehicleMotion,4>,64> history;
 inline const VehicleMotion* sample(uintptr_t car,uintptr_t clump,uintptr_t matrix,float distance2) {
     const DWORD now=read<DWORD>(0xB7CB84);
     const auto model=read<uint16_t>(car+0x22);
@@ -33,6 +33,7 @@ inline const VehicleMotion* sample(uintptr_t car,uintptr_t clump,uintptr_t matri
     if(same && !elapsed)return entry;
     const unsigned gear=read<uint8_t>(car+0x4b4);
     const auto velocity=read<Vec>(car+0x44)*50.f;
+    if(!std::isfinite(dot(velocity,velocity)))return nullptr;
     const bool player=read<uint8_t>(car+0x1dd)!=0;
     const int playerChange=player ? playerShift(car,now) : 0;
     if(!same || elapsed>200) {
@@ -40,15 +41,16 @@ inline const VehicleMotion* sample(uintptr_t car,uintptr_t clump,uintptr_t matri
         if(!box)return {};
         *entry={};
         entry->vehicle=car;entry->clump=clump;entry->model=model;
-        entry->weight=BodyMotion::heavy(read<float>(car+0x8c),read<Vec>(box+12)-read<Vec>(box));
-        entry->halfWidth=std::max(.4f,(read<Vec>(box+12).x-read<Vec>(box).x)*.5f);
+        const Vec hi=read<Vec>(box+12),size=hi-read<Vec>(box);
+        entry->weight=BodyMotion::heavy(read<float>(car+0x8c),size);
+        entry->halfWidth=std::max(.4f,size.x*.5f);
         const auto info=model<20000 ? read<uintptr_t>(0xA9B0C8+4*model) : 0;
         if(info)entry->rearRadius=.5f*read<float>(info+0x44);
         entry->motion.previousVelocity=velocity;
         entry->previousGear=gear;
         const auto frontWheel=read<uintptr_t>(car+0x650);
         entry->frontAxle=frontWheel && read<uintptr_t>(frontWheel+4)==read<uintptr_t>(clump+4)
-            ? std::max(0.f,read<Vec>(frontWheel+64).y) : std::max(0.f,read<Vec>(box+12).y)*.65f;
+            ? std::max(0.f,read<Vec>(frontWheel+64).y) : std::max(0.f,hi.y)*.65f;
     } else {
         const Vec forward=read<Vec>(matrix+16);
         RearWheelHop hop{};
@@ -65,9 +67,10 @@ inline const VehicleMotion* sample(uintptr_t car,uintptr_t clump,uintptr_t matri
             // DrawPerformanceCar supplies engine vibration only before first gear or while staging.
             const bool staging=burnout || (roadSpeed<.5f && gas>.1f &&
                 (handThrottle || read<float>(car+0x4a0)>.1f));
-            const float burnoutScale=(staging || handThrottle) ? gas*unitRange(1-length(velocity)/2.24f) : 0;
+            const float speed=(staging || handThrottle || (player && gear)) ? length(velocity) : 0.f;
+            const float burnoutScale=(staging || handThrottle) ? gas*unitRange(1-speed/2.24f) : 0;
             const bool wheelHop=hopGain>0 && entry->weight<1;
-            const float tolerance=player ? (!gear ? 71.f : .5f+unitRange((length(velocity)-10.f)/61.f)) : 1.f;
+            const float tolerance=player ? (!gear ? 71.f : .5f+unitRange((speed-10.f)/61.f)) : 1.f;
             unsigned contacts=0;
             bool rough=false;
             for(unsigned i=0;i<4;++i) {
@@ -198,7 +201,7 @@ inline const VehicleMotion* renderMotion(uintptr_t car,uintptr_t clump,uintptr_t
     return sample(car,clump,matrix,distance2);
 }
 inline Vec lampOffset(uintptr_t car,Vec offset) {
-    if(!enabled || !gameplay() || read<unsigned>(car+0x594)>2)return offset;
+    if(!gameplay() || read<unsigned>(car+0x594)>2)return offset;
     const auto matrix=read<uintptr_t>(car+0x14),clump=read<uintptr_t>(car+0x18);
     if(!matrix || !clump)return offset;
     const auto motion=renderMotion(car,clump,matrix);
@@ -210,13 +213,13 @@ inline Vec lampOffset(uintptr_t car,Vec offset) {
 }
 inline void __cdecl render(uintptr_t car) {
     const auto draw=reinterpret_cast<void(__cdecl*)(uintptr_t)>(0x553260);
-    auto pending=sceneActive && (read<uint8_t>(car+0x36)&7)==2 ? sceneSlot(car) : nullptr;
+    if(!enabled || (read<uint8_t>(car+0x36)&7)!=2 || read<unsigned>(car+0x594)>2 || !gameplay()) {
+        draw(car);return;
+    }
+    auto pending=sceneActive ? sceneSlot(car) : nullptr;
     if(pending && pending->owner) {
         pending->restore();
         pending->count=0;
-    }
-    if(!enabled || (read<uint8_t>(car+0x36)&7)!=2 || read<unsigned>(car+0x594)>2 || !gameplay()) {
-        draw(car);return;
     }
     const auto matrix=read<uintptr_t>(car+0x14),clump=read<uintptr_t>(car+0x18);
     if(!matrix || !clump || !read<uintptr_t>(clump+4)){draw(car);return;}
@@ -295,7 +298,7 @@ inline void __cdecl render(uintptr_t car) {
             auto& palette=palettes[n];
             auto slot=reinterpret_cast<Transform**>(hierarchy+8);
             const int bones=read<int>(hierarchy+4);
-            if(*slot && bones>0) {
+            if(*slot && bones>0 && bones<=4096) {
                 Transform* scratch=small[n];
                 if(bones<=48 && !borrowed[n])borrowed[n]=true;
                 else {
@@ -316,7 +319,8 @@ inline void __cdecl render(uintptr_t car) {
     for(unsigned n=9;n--;) {
         auto& palette=palettes[n];
         if(!palette.slot)continue;
-        *palette.slot=palette.original;
+        const auto temporary=palette.large ? palette.large.get() : small[n];
+        if(*palette.slot==temporary)*palette.slot=palette.original;
         if(!palette.large)borrowed[n]=false;
     }
     // Nested vehicle draws may have claimed an empty slot during draw(car).

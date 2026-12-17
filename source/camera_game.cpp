@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 #include "camera_game.hpp"
+#include "visuals.hpp"
 #include "chase_collision.hpp"
 #include "game.hpp"
 
@@ -73,10 +74,10 @@ uintptr_t playerVehicle(unsigned active, uintptr_t view, unsigned mode, unsigned
     auto ped=reinterpret_cast<FindPed>(0x56E210)(-1);
     return ped && ped==read<uintptr_t>(car+0x460) ? car : 0;
 }
-void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, unsigned zoom, float dt) {
+void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, unsigned zoom, float dt,Vec velocity) {
     const Vec centre=read<Vec>(mat+0x30);
-    const bool reset=state.vehicle!=car ||
-                     (frame-state.frame)>1 || length(centre-state.shape.centre)>20.f;
+    const Vec delta=centre-state.shape.centre;
+    const bool reset=state.vehicle!=car || (frame-state.frame)>1 || dot(delta,delta)>400.f;
     if(reset) {
         state={};
         state.vehicle=car;
@@ -112,7 +113,7 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
     input.profile=selected;
     input.zoom=zoom;
     input.dt=dt; input.returnTimeout=returnTimeout; input.returnSpeed=returnSpeed;
-    input.velocity=read<Vec>(car+0x44)*50.f;
+    input.velocity=velocity*50.f;
     input.forward=state.shape.forward;
     input.viewFront=read<Vec>(cameraAddress+0x984);
     if(zoom && read<uint16_t>(view+0xC)==18) {
@@ -143,6 +144,8 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
                        std::abs(dot(read<Vec>(car+0xE0),input.forward))>.25f;
     float totalWeight=0;
     unsigned contacts=0;
+    unsigned lastSurface=~0u;
+    Road road{};
     for(unsigned i=0;carWheels && i<4;++i) {
         // The completed sample is kept after ProcessControl resets its working array.
         const float compression=read<float>(car+0x7E4+4*i);
@@ -151,8 +154,10 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
         if(!input.grounded || !(compression>=0 && compression<1.f)) continue;
         const auto surface=read<uint8_t>(car+0x724+44*i+0x24);
         if(surface>=179) continue;
-        const unsigned roughness=reinterpret_cast<SurfaceRoughness>(0x55E810)(0xB79538,surface);
-        const Road road=wheelSurface(surface,roughness);
+        if(surface!=lastSurface) {
+            lastSurface=surface;
+            road=wheelSurface(surface,reinterpret_cast<SurfaceRoughness>(0x55E810)(0xB79538,surface));
+        }
         totalWeight+=road.amplitude;
         input.road.frequency+=road.amplitude*road.frequency;
         ++contacts;
@@ -167,6 +172,7 @@ void updateInput(uintptr_t car, uintptr_t mat, uintptr_t view, unsigned frame, u
     state.effect=state.controller.step(input);
 }
 void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,float dt,unsigned frame,bool liftEye) {
+    if(!liftEye && trafficRollGain<=0)return;
     const Vec eye=placement.eye;
     const Vec carRight=read<Vec>(matrix),forward=state.shape.forward;
     const Vec velocity=trafficRollGain>0 ? read<Vec>(playerCar+0x44)*50.f : Vec{};
@@ -178,7 +184,7 @@ void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,flo
         const Vec centre=state.shape.centre+carRight*offset.x+forward*offset.y+state.shape.up*offset.z;
         const Vec heading=drive>0 ? velocity*(1/speed) : Vec{};
         const Vec middle=(centre+eye)*.5f;
-        std::array<uintptr_t,32> candidates{};
+        std::array<uintptr_t,32> candidates;
         short count{};
         if(liftEye || drive>0)reinterpret_cast<Nearby>(0x564a20)(middle,14.f+length(eye-middle),false,&count,short(candidates.size()),
                                             candidates.data(),false,true,false,false,false);
@@ -189,9 +195,10 @@ void trafficMotion(Placement& placement,uintptr_t playerCar,uintptr_t matrix,flo
             if(!other || other==playerCar)continue;
             const auto m=read<uintptr_t>(other+0x14);
             if(!m)continue;
+            const Vec origin=read<Vec>(m+48);
             const auto box=reinterpret_cast<uintptr_t(__thiscall*)(uintptr_t)>(0x535300)(other);
             if(!box)continue;
-            const Vec x=read<Vec>(m),y=read<Vec>(m+16),up=read<Vec>(m+32),origin=read<Vec>(m+48);
+            const Vec x=read<Vec>(m),y=read<Vec>(m+16),up=read<Vec>(m+32);
             const Vec lo=read<Vec>(box),hi=read<Vec>(box+12);
             const Vec half=(hi-lo)*.5f,mid=(lo+hi)*.5f;
             if(liftEye) {
@@ -313,6 +320,8 @@ float applyCamera(float nativeFov) {
         writePose(orient(end,eye),native);
         return exitBlend.fov+(nativeFov-exitBlend.fov)*w;
     }
+    const Vec velocity=read<Vec>(car+0x44);
+    if(!std::isfinite(dot(velocity,velocity)) || !std::isfinite(nativeFov))return releaseCamera(nativeFov);
     if(read<unsigned>(view+0x28)!=3) {
         // GTA's discrete look commands include the combined rear view.
         return releaseCamera(nativeFov);
@@ -334,7 +343,7 @@ float applyCamera(float nativeFov) {
     }
     if(repeated && state.vehicle==car && state.zoom==zoom && state.usedRoof==roof &&
        state.profile==selected) return exitBlend.fov;
-    updateInput(car,mat,view,frame,zoom,dt);
+    updateInput(car,mat,view,frame,zoom,dt,velocity);
     const Response& effect=state.effect;
     if((zoom && effect.lag==0) || (!zoom && effect.targetHeight==0)) return nativeFov;
     const ChaseFrame chase=(mode==18 && zoom && !roof) ? stockChase(view,state.shape) : ChaseFrame{};
@@ -364,16 +373,19 @@ float applyCamera(float nativeFov) {
     desired.look=desired.eye+blendBearing(start.front,desiredFront,blend)*reach;
     desired.up=start.up+(desired.up-start.up)*blend;
     constexpr uintptr_t ignoreEntity=0xB7CD68;
-    const auto previous=read<uintptr_t>(ignoreEntity);
+    struct RestoreIgnore {
+        uintptr_t previous;
+        ~RestoreIgnore(){write(ignoreEntity,previous);}
+    } restore{read<uintptr_t>(ignoreEntity)};
     write(ignoreEntity,car);
-    const auto rwCam=read<uintptr_t>(0xC1703C);
-    const float nearZ=rwCam ? std::clamp(read<float>(rwCam+0x80),.10f,1.f) : .3f;
-    const float halfW=rwCam ? std::clamp(read<float>(rwCam+0x68),.1f,3.f) : 1.f;
-    const float halfH=rwCam ? std::clamp(read<float>(rwCam+0x6c),.1f,3.f) : .75f;
     Pose pose;
     if(usesRoadBrakes(state.type))
         trafficMotion(desired,car,mat,dt,frame,zoom!=0);
     if(zoom) {
+        const auto rwCam=read<uintptr_t>(0xC1703C);
+        const float nearZ=rwCam ? std::clamp(read<float>(rwCam+0x80),.10f,1.f) : .3f;
+        const float halfW=rwCam ? std::clamp(read<float>(rwCam+0x68),.1f,3.f) : 1.f;
+        const float halfH=rwCam ? std::clamp(read<float>(rwCam+0x6c),.1f,3.f) : .75f;
         const ChaseBody body{state.shape.centre,read<Vec>(mat),state.shape.forward,state.shape.up,
                              state.boxMin,state.boxMax,state.hasBox};
         auto cast=[](Vec from,Vec to,ChaseHit& hit) {
@@ -387,7 +399,6 @@ float applyCamera(float nativeFov) {
         state.travel={};
         pose=orient(desired,limitTravel(desired.anchor,desired.eye,.12f,hitGeometry));
     }
-    write(ignoreEntity,previous);
     writePose(pose,native);
     exitBlend={pose,fov,0,frame,true};
     return fov;
@@ -438,7 +449,7 @@ template<class Draw> int submit(Vertex* input,int count,Draw draw) {
     std::array<Vertex,96> local;
     Vertex* copy=local.data();
     if(static_cast<size_t>(count)>local.size()) {
-        try { largeBatch.resize(count); }
+        try { if(largeBatch.size()<size_t(count))largeBatch.resize(count); }
         catch(...) { return draw(input); }
         copy=largeBatch.data();
     }
@@ -480,33 +491,30 @@ struct HudScope {
     }
     ~HudScope() {
         if(slots) {
-            write(slots,original);
+            // Preserve a slot if a nested renderer replaced it during this draw.
+            const Dispatch live=read<Dispatch>(slots);
+            if(live.line==scaled.line)write(slots,original.line);
+            if(live.triangle==scaled.triangle)write(slots+4,original.triangle);
+            if(live.primitive==scaled.primitive)write(slots+8,original.primitive);
+            if(live.indexed==scaled.indexed)write(slots+12,original.indexed);
             inScope=false;
         }
     }
 };
-void __cdecl hud() { HudScope scope; nextHud(); }
-void __cdecl afterFade() { HudScope scope; nextAfter(); }
-void __cdecl fonts() { HudScope scope; nextFonts(); }
-
-template<class Fn> bool replaceBranch(uintptr_t addr,uint8_t opcode,Fn& previous,Fn to) {
-    if(read<uint8_t>(addr)!=opcode) return false;
-    auto target=addr+5+read<int32_t>(addr+1);
-    if(target==reinterpret_cast<uintptr_t>(to)) return true;
-    // An ASI loaded earlier may already be handling this same call site.
-    // Chain its code if it retained the call/jump and the surrounding layout.
-    if(!executableTarget(target)) return false;
-    auto operand=reinterpret_cast<void*>(addr+1);
-    DWORD protect;
-    if(!VirtualProtect(operand,4,PAGE_EXECUTE_READWRITE,&protect)) return false;
-    const uint32_t relative=reinterpret_cast<uintptr_t>(to)-(addr+5);
-    previous=reinterpret_cast<Fn>(target);
-    write(addr+1,relative);
-    FlushInstructionCache(GetCurrentProcess(),operand,4);
-    DWORD unused;
-    VirtualProtect(operand,4,protect,&unused);
-    return true;
+void __cdecl hud() {
+    serviceFrame("hud");
+    visuals::beforeHud();
+    HudScope scope;
+    nextHud();
 }
+void __cdecl afterFade() { HudScope scope; nextAfter(); }
+void __cdecl fonts() {
+    serviceFrame("fonts");
+    visuals::finishScene();
+    HudScope scope;
+    nextFonts();
+}
+
 }
 
 void select(Profile p,float factor,VehicleOptions options,float timeout,float speed,bool hudShake, RoofOptions roof,float rollGain) {
@@ -521,23 +529,18 @@ void select(Profile p,float factor,VehicleOptions options,float timeout,float sp
     selected=p;
 }
 bool active() {return state.vehicle && state.frame==read<unsigned>(gameFrame);}
-void installGame() {
-    constexpr uintptr_t argument=0x52C971;
+unsigned installGame() {
+    unsigned status=0;
+    constexpr uintptr_t site=0x52C971;
     const uint8_t original[]={0x8b,0x54,0x24,0x58,0x52};
-    if(!std::memcmp(reinterpret_cast<const void*>(argument),original,sizeof(original))) {
-        DWORD old;
-        auto* code=reinterpret_cast<void*>(argument);
-        if(VirtualProtect(code,sizeof(original),PAGE_EXECUTE_READWRITE,&old)) {
-            write(argument+1,uint32_t(reinterpret_cast<uintptr_t>(&prepareCamera)-argument-5));
-            write(argument,uint8_t(0xe8));
-            FlushInstructionCache(GetCurrentProcess(),code,sizeof(original));
-            DWORD unused;
-            VirtualProtect(code,sizeof(original),old,&unused);
-        }
-    }
-    replaceBranch(0x53EB12,0xE8,nextHud,hud);
-    replaceBranch(0x53EBA2,0xE8,nextAfter,afterFade);
-    replaceBranch(0x53EBB1,0xE8,nextFonts,fonts);
+    uint8_t branch[5]={0xe8};
+    const uint32_t offset=uintptr_t(prepareCamera)-site-5;
+    std::memcpy(branch+1,&offset,4);
+    if(hooks::mapped(site,5,true) && hooks::replace(site,original,branch,5))status|=1;
+    if(hooks::chain(0x53EB12,nextHud,hud))status|=2;
+    if(hooks::chain(0x53EBA2,nextAfter,afterFade))status|=4;
+    if(hooks::chain(0x53EBB1,nextFonts,fonts))status|=8;
+    return status;
 }
 extern "C" __declspec(dllexport) float __cdecl WhooshGetHudScale() {
     return enableHudShake && selected==Profile::Carbon && active() && gameplay()

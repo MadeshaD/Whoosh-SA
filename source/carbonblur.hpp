@@ -18,16 +18,27 @@ static_assert(sizeof(BlurVertex)==28);
 struct Targets {
     uintptr_t raster[2]{};
     int width{},height{};
-    bool resize(int w,int h) {
-        if(w==width && h==height && raster[0] && raster[1])return true;
-        for(auto& target:raster){
+    DWORD failedAt{};
+    void release() {
+        for(auto& target:raster) {
             if(target)reinterpret_cast<int(__cdecl*)(uintptr_t)>(0x7fb020)(target);
             target=0;
         }
+    }
+    bool resize(int w,int h) {
+        if(w==width && h==height) {
+            if(raster[0] && raster[1])return true;
+            if(GetTickCount()-failedAt<500)return false;
+        }
+        release();
         width=w;height=h;
         for(auto& target:raster) {
             target=reinterpret_cast<uintptr_t(__cdecl*)(int,int,int,int)>(0x7fb230)(w,h,32,0x0505);
-            if(!target)return false;
+            if(!target) {
+                release();
+                failedAt=GetTickCount();
+                return false;
+            }
         }
         return true;
     }
@@ -58,11 +69,11 @@ inline uintptr_t filter(uintptr_t capture,int w,int h,int bw,int bh,
        !acquire(capture,input))return 0;
     HRESULT depthResult=device->GetDepthStencilSurface(&depth.p);
     if(FAILED(depthResult) && depthResult!=D3DERR_NOTFOUND){result=depthResult;return 0;}
+    D3DSURFACE_DESC sizes[2];
     for(unsigned i=0;i<2;++i) {
-        bool ok=acquire(targets.raster[i],texture[i]) &&
-                SUCCEEDED(result=static_cast<IDirect3DTexture9*>(texture[i].p)->GetSurfaceLevel(0,&surface[i].p));
-
-        if(!ok)return 0;
+        if(!acquire(targets.raster[i],texture[i]) ||
+           FAILED(result=static_cast<IDirect3DTexture9*>(texture[i].p)->GetSurfaceLevel(0,&surface[i].p)) ||
+           FAILED(result=surface[i].p->GetDesc(&sizes[i])))return 0;
     }
     stage="save render state";
     if(FAILED(result=device->CreateStateBlock(D3DSBT_ALL,&state.p)))return 0;
@@ -123,9 +134,8 @@ inline uintptr_t filter(uintptr_t capture,int w,int h,int bw,int bh,
     for(unsigned pass=0;pass<passes && ok;++pass) {
         stage="bind spatial pass target";
         const unsigned dest=pass%2;
-        D3DSURFACE_DESC desc{};
-        ok=SUCCEEDED(result=surface[dest].p->GetDesc(&desc)) &&
-           SUCCEEDED(result=device->SetTexture(0,nullptr)) &&
+        const auto& desc=sizes[dest];
+        ok=SUCCEEDED(result=device->SetTexture(0,nullptr)) &&
            SUCCEEDED(result=device->SetRenderTarget(0,surface[dest].p)) &&
            SUCCEEDED(result=device->SetTexture(0,pass?texture[1-dest].p:input.p));
         if(!ok)break;
@@ -138,13 +148,10 @@ inline uintptr_t filter(uintptr_t capture,int w,int h,int bw,int bh,
             BlurVertex quad[4];
             for(unsigned i=0;i<4;++i) {
                 UV uv{float(i&1),float(i>>1)};
-                UV sample=pass ? spatialTap(uv,motion,exposure,useCarbon,pass,tap,desc.Width,desc.Height)
-                               : UV{uv.x*w/bw,uv.y*h/bh};
-                if(pass==4) {
-                    // Sample towards the optical centre. The middle pixel stays fixed
-                    // even when the player is looking sideways or backwards.
-                    sample=nitrousRadialTap(uv,radial,tap);
-                }
+                UV sample;
+                if(!pass)sample={uv.x*w/bw,uv.y*h/bh};
+                else if(pass==4)sample=nitrousRadialTap(uv,radial,tap);
+                else sample=spatialTap(uv,motion,exposure,useCarbon,pass,tap,desc.Width,desc.Height);
                 quad[i]={uv.x*desc.Width-.5f,uv.y*desc.Height-.5f,0,1,
                          (spatialAlpha(useCarbon,tap)<<24)|0xffffffu,sample};
             }

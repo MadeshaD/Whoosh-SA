@@ -371,7 +371,8 @@ Placement place(const Pose& native, const Vehicle& car, const Response& r, bool 
     return p;
 }
 Pose orient(const Placement& p, Vec clippedEye) {
-    Vec forward=normalized(p.look-(p.keepBearing ? p.eye : clippedEye),normalized(p.look-p.eye,{0,1,0}));
+    Vec forward=normalized(p.look-p.eye,{0,1,0});
+    if(!p.keepBearing)forward=normalized(p.look-clippedEye,forward);
     Vec right=normalized(cross(forward,p.up),normalized(cross(forward,{0,0,1}),{1,0,0}));
     return {clippedEye,forward,normalized(cross(right,forward),{0,0,1})};
 }

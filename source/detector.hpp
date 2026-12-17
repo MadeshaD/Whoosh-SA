@@ -43,6 +43,12 @@ public:
     void configure(Settings settings) { cfg=settings; }
     void reset();
 private:
+    // Written only up to the count returned by the query. Resetting the
+    // temporal state must not initialize hundreds of unused records.
+    struct Choice { Event e{}; Vec from{},target{},centre{}; bool compact{}; };
+    static constexpr int capacity=256;
+    std::array<Body,capacity> bodies;
+    std::array<Choice,capacity+2> candidates;
     struct Side { bool wall{}; float gap{}; float distance{}; Vec normal{}; };
     struct Recent { uintptr_t id{}; Vec at{}; uint32_t when{}; };
     Settings cfg;

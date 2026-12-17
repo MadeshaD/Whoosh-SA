@@ -12,5 +12,5 @@ bool passReady();
 bool nitrousReady();
 void nitrous(float power);
 void silence();
-void play(Event event);
+void play(const Events& events);
 }

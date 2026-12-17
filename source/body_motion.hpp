@@ -53,7 +53,6 @@ struct BodyMotion {
     float roll{},pitch{},shift{},longitudinal{},shiftLoad{},previousPower{},torqueRoll{};
     float burnoutTime{},burnoutRoll{};
     int burnoutSide{};
-    unsigned gear=1;
     // Map GTA mass and collision-box dimensions continuously between the two
     // ranges of ecar body controls. The scale belongs to the GTA adaptation.
     static float heavy(float mass,Vec size) {
@@ -66,7 +65,8 @@ struct BodyMotion {
              RearWheelHop rearSlip,float clock,int change,bool engineInRange=true,float power=0,float burnoutSlip=0,int wheelSide=1,float hopGain=1) {
         constexpr float rad=.01745329252f, circle=6.28318530718f;
         const Vec accel=(velocity-previousVelocity)*(1.f/(9.8f*dt));
-        const float side=dot(accel,right),speed=length(velocity);
+        const float side=dot(accel,right);
+        const bool moving=dot(velocity,velocity)>=1.f;
         const float input=std::clamp(dot(accel,forward),-2.f,2.f);
         if(input!=longitudinal)longitudinal+=(input-longitudinal)*(-std::expm1(-dt/.14f));
         const float along=longitudinal;
@@ -78,10 +78,10 @@ struct BodyMotion {
             return now+std::clamp(goal-now,-rate*dt,rate*dt);
         };
         // Positive GTA roll about local forward lowers the right side.
-        const float targetRoll=(speed>=1 && std::abs(side)>=.2f) ?
+        const float targetRoll=(moving && std::abs(side)>=.2f) ?
             -std::clamp(side,-1.f,1.f)*(2-weight) : 0;
         // UpdateBodyAnimation applies another 1/g only to the longitudinal ramp.
-        const float targetPitch=(speed>=1 && std::abs(along)>=.2f) ?
+        const float targetPitch=(moving && std::abs(along)>=.2f) ?
             amplitude*std::clamp(along/(9.8f*range),-1.f,1.f) : 0;
         roll=seek(roll,targetRoll,8);
         if(targetPitch!=pitch) {
@@ -90,14 +90,13 @@ struct BodyMotion {
         }
         if(engineInRange && change) {
             shiftLoad=unitRange((std::abs(along)-.1f)/.4f);
-            gear=unsigned(std::abs(change));
+            shiftLoad*=std::pow(.95f,float(std::abs(change)-1))*(change<0?.25f:1.f);
             shift=change>0 ? 1.f : -1.f;
         }
         previousVelocity=velocity;
         float nod=0;
         if(engineInRange && shift!=0) {
-            nod=std::sin(std::abs(shift)*3.14159265f)*2.25f*agility*shiftLoad*
-                std::pow(.95f,float(gear-1))*(shift<0?.25f:1.f);
+            nod=std::sin(std::abs(shift)*3.14159265f)*2.25f*agility*shiftLoad;
             shift=seek(shift,0,8.f/2.25f);
         } else shift=0;
         const float vibration=revs>0 ? agility*revs*(.1f+.2f*revs)*std::sin(clock*circle*10.f) : 0;
